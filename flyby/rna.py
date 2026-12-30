@@ -11,9 +11,11 @@ from __future__ import annotations
 import csv
 import importlib
 import math
+import re
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -40,40 +42,93 @@ FALLBACK_STROMAL_MARKERS: tuple[str, ...] = ("COL1A1", "COL1A2", "FAP", "ACTA2",
 FALLBACK_APM_MARKERS: tuple[str, ...] = ("HLA-A", "HLA-B", "HLA-C", "B2M", "TAP1", "TAP2", "PSMB8", "PSMB9", "NLRC5")
 
 
+_ENSEMBL = re.compile(r"ENSG[0-9]+(?:\.[0-9]+)?")
+_SYMBOL_COLUMNS = ("gene_symbol", "gene_name", "symbol", "gene")
+_ID_COLUMNS = ("gene_id", "ensembl_gene_id", "ensembl_id")
+
+
+@lru_cache(maxsize=1)
+def _gene_symbols() -> dict[str, str]:
+    """Use Pirlygenes' offline index without loading a whole expression cohort."""
+    try:
+        pg = importlib.import_module("pirlygenes")
+        frame = pg.get_data("ensembl-gene-index").dropna(subset=["ensembl_gene_id", "symbol"])
+    except (ImportError, KeyError, ValueError, OSError):
+        # Mixed tables still have useful explicit symbols in a base installation.
+        return {}
+    return dict(zip(frame["ensembl_gene_id"], frame["symbol"].str.upper(), strict=True))
+
+
+def validated_tpm(values: Mapping[str, float]) -> dict[str, float]:
+    """Resolve gene IDs and use the same duplicate and validity rules for tables and mappings."""
+    tpm: dict[str, float] = {}
+    for key, value in values.items():
+        name = key.strip().upper()
+        if not name:
+            raise ValueError("Expected a gene symbol or Ensembl gene ID")
+        if _ENSEMBL.fullmatch(name):
+            name = name.partition(".")[0]
+            name = _gene_symbols().get(name, name)
+        v = float(value)
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(f"Invalid TPM for {name}. Expected a finite nonnegative number.")
+        tpm[name] = max(tpm.get(name, 0.0), v)
+    if not tpm:
+        raise ValueError("No gene-level TPM measurements found")
+    if all(_ENSEMBL.fullmatch(g) for g in tpm):
+        if not _gene_symbols():
+            raise ValueError("Install 'flyby[rna]' to resolve Ensembl IDs or supply a gene_symbol column.")
+        raise ValueError("No Ensembl IDs matched the human gene index. Supply gene symbols.")
+    return tpm
+
+
 def load_expression_tpm(path: str | Path) -> dict[str, float]:
-    """Load a gene expression TSV/CSV into ``GENE_SYMBOL -> TPM``."""
-    p = Path(path)
+    """Load gene-level TPM, preferring an explicit symbol over an Ensembl ID."""
     out: dict[str, float] = {}
-    with open_text(p) as fh:
+    with open_text(path) as fh:
         first = next((line for line in fh if line.strip()), "")
         if not first:
             raise ValueError("Empty expression table")
         delim = "\t" if "\t" in first else ","
-        header = [c.strip().lower() for c in next(csv.reader([first], delimiter=delim))]
-        sym_idx = next((i for i, c in enumerate(header) if c in ("gene_symbol", "gene_name", "symbol", "gene")), -1)
-        tpm_idx = next((i for i, c in enumerate(header) if c == "tpm"), -1)
-        if min(sym_idx, tpm_idx) < 0:
-            raise ValueError("Expected gene symbol and TPM columns")
-        for row in csv.reader(fh, delimiter=delim):
+        header = [c.strip().lower() for c in next(csv.reader([first.lstrip("\ufeff")], delimiter=delim))]
+        keys = [header.index(c) for c in (*_SYMBOL_COLUMNS, *_ID_COLUMNS) if c in header]
+        # Kallisto gene_abundance.tsv uses this specific layout. Never substitute raw counts.
+        if "tpm" in header:
+            column = "tpm"
+        elif {"abundance", "counts", "length"}.issubset(header):
+            column = "abundance"
+        else:
+            raise ValueError("Expected gene-level TPM or Kallisto gene abundance with counts and length")
+        if not keys:
+            raise ValueError("Expected a gene_symbol or Ensembl gene_id column alongside TPM")
+        if header.count(column) != 1:
+            raise ValueError("Expected a single TPM column for one specimen")
+        tpm_idx = header.index(column)
+        sample_idx = next((i for i, name in enumerate(header) if name in {"sample", "sample_id"}), None)
+        sample = None
+        for n, row in enumerate(csv.reader(fh, delimiter=delim), 2):
             if not any(v.strip() for v in row):
                 continue
-            if len(row) <= max(sym_idx, tpm_idx):
-                raise ValueError("Incomplete expression row")
-            sym = row[sym_idx].strip().upper()
-            if not sym:
+            if len(row) <= max(tpm_idx, *keys, sample_idx or 0):
+                raise ValueError(f"Incomplete expression row {n}")
+            if sample_idx is not None:
+                if sample is not None and sample != row[sample_idx].strip():
+                    raise ValueError("Multiple samples in expression table. Provide one specimen at a time.")
+                sample = row[sample_idx].strip()
+            names = [row[i].strip().upper() for i in keys if row[i].strip() not in ("", ".", "-")]
+            if not names:
                 continue
-            val = float(row[tpm_idx])
+            name = names[0]
+            if name.startswith("ENST") and name[4:].partition(".")[0].isdigit():
+                raise ValueError("Aggregate transcript expression to gene-level TPM before running Flyby")
+            try:
+                val = float(row[tpm_idx])
+            except ValueError as exc:
+                raise ValueError(f"Invalid TPM for {name} at row {n}") from exc
             if not math.isfinite(val) or val < 0:
-                raise ValueError(f"Invalid TPM for {sym}")
-            out[sym] = max(out.get(sym, 0.0), val)
-    return out
-
-
-def validated_tpm(values: Mapping[str, float]) -> dict[str, float]:
-    tpm = {k.strip().upper(): float(v) for k, v in values.items()}
-    if not tpm or "" in tpm or not all(math.isfinite(v) and v >= 0 for v in tpm.values()):
-        raise ValueError("Expected finite nonnegative gene-level TPM")
-    return tpm
+                raise ValueError(f"Invalid TPM for {name} at row {n}")
+            out[name] = max(out.get(name, 0.0), val)
+    return validated_tpm(out)
 
 
 def panel_log2_score(tpm: Mapping[str, float], genes: Sequence[str]) -> float | None:
@@ -88,8 +143,10 @@ def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: 
     """Use Trufflepig's symbol-space decomposition and reference-calibrated purity independently."""
     decomp = importlib.import_module("trufflepig.expression_decomposition")
     common = importlib.import_module("trufflepig.common")
-    by_symbol = {symbol: gid for gid, symbol in common.ensembl_id_to_symbol_map().items()}
-    rows = [(by_symbol[g], g, v) for g, v in tpm.items() if g in by_symbol]
+    by_symbol = {}
+    for gid, symbol in common.ensembl_id_to_symbol_map().items():
+        by_symbol.setdefault(symbol.upper(), (gid, symbol))
+    rows = [(*by_symbol[g], v) for g, v in tpm.items() if g in by_symbol]
     if len(rows) < min_genes:
         return {"warnings": ("Too few genes matched Trufflepig's reference to estimate RNA content.",)}
     pd = importlib.import_module("pandas")
@@ -101,9 +158,12 @@ def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: 
     result = decomp.decompose_expression(normalized, cancer=cancer_type)
     model = result["purity"]
     fractions = {str(k): float(v) for k, v in model.get("subtracted_fractions", {}).items() if v is not None}
+    residual = model.get("residual_fraction")
+    if any(not 0 <= v <= 1 for v in fractions.values()) or (residual is not None and not 0 <= residual <= 1):
+        raise ValueError("Invalid reference decomposition fractions")
     out: dict[str, Any] = {
         "background_fractions": fractions,
-        "residual_fraction": model.get("residual_fraction"),
+        "residual_fraction": float(residual) if residual is not None else None,
         "warnings": tuple(model.get("consistency_flags", ())),
     }
     try:
@@ -118,6 +178,11 @@ def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: 
             lo, hi = float(res["overall_lower"]), float(res["overall_upper"])
             if 0 <= lo <= out["estimate"] <= hi <= 1:
                 out["purity_range"] = (lo, hi)
+        if residual is not None and abs(residual - out["estimate"]) > 0.25:
+            out["warnings"] += (
+                "RNA content and the unsubtracted RNA fraction differ by over 25 percentage points. "
+                "Check the lineage assumption and background model.",
+            )
     return out
 
 
@@ -136,6 +201,7 @@ def contextualize_rna(
     *,
     rna_bam: str | Path | None = None,
     min_genes: int = 200,
+    rna_mode: str = "auto",
     cell_line_cutoff: float = 1.5,
     reference_filename: str | Path | None = None,
     allele_sequences: Mapping[str, str] | None = None,
@@ -149,6 +215,8 @@ def contextualize_rna(
     ----------
     expression_tpm
         Gene-level ``symbol -> TPM`` mapping or path to a TSV/CSV expression table.
+    rna_mode
+        "markers" skips reference decomposition. "auto" tries it for sufficiently large tables.
     rna_bam
         Optional aligned tumor RNA BAM for allele-specific HLA 21-mer read counting.
     allele_sequences
@@ -161,9 +229,16 @@ def contextualize_rna(
     RnaContextResult
         Lineage, RNA purity prior, TME/stromal/APM scores, and optional HLA RNA allele counts.
     """
-    raw_map = load_expression_tpm(expression_tpm) if isinstance(expression_tpm, (str, Path)) else expression_tpm
     validate_build(genome_build)
-    tpm = validated_tpm(raw_map)
+    if rna_mode not in {"auto", "markers"}:
+        raise ValueError("Expected RNA mode auto or markers")
+    if min_genes < 1:
+        raise ValueError("Expected a positive minimum gene count")
+    tpm = (
+        load_expression_tpm(expression_tpm)
+        if isinstance(expression_tpm, (str, Path))
+        else validated_tpm(expression_tpm)
+    )
     panels = marker_panels()
     scores = {cell: score for cell, markers in panels.items() if (score := panel_log2_score(tpm, markers)) is not None}
     stromal = {cell for cell in panels if cell.lower().startswith(("fibroblast", "endothelial", "stromal", "pericyte"))}
@@ -179,16 +254,18 @@ def contextualize_rna(
     details: dict[str, Any] = {}
     if not any(tpm.values()):
         details["warnings"] = ("All supplied expression values are zero. Check quantification and coverage.",)
-    elif len(tpm) >= min_genes:
+    elif rna_mode == "auto" and len(tpm) >= min_genes:
         try:
             details = decompose_rna(tpm, cancer_type_hint, min_genes)
             if "background_fractions" in details:
                 source = "trufflepig"
-        except (ImportError, ValueError, KeyError, IndexError, RuntimeError, OSError) as exc:
+        except ImportError:
+            details["warnings"] = ("Using marker scores only. Install 'flyby[rna]' for RNA decomposition.",)
+        except (ValueError, KeyError, IndexError, RuntimeError, OSError) as exc:
             details["warnings"] = (f"RNA decomposition unavailable ({exc}). Reporting marker scores only.",)
     inferred_ct = details.get("type") if not cancer_type_hint else None
     purity_est = details.get("estimate")
-    if inferred_ct is None:
+    if inferred_ct is None and not cancer_type_hint:
         best_ct: str | None = None
         best_score = -1.0
         for code, panel in FALLBACK_LINEAGE_PANELS.items():
@@ -198,6 +275,12 @@ def contextualize_rna(
                 best_ct = code
         if best_ct is not None and best_score >= 2.0:
             inferred_ct = best_ct
+
+    if not any(g in tpm for g in curated):
+        details["warnings"] = (
+            *details.get("warnings", ()),
+            "No immune panel genes matched. Check gene identifiers and use gene-level TPM.",
+        )
 
     is_cell_line: bool | None = None
     if any(tpm.values()) and immune_score is not None and stromal_score is not None:
@@ -212,7 +295,14 @@ def contextualize_rna(
             purity_conf = "high"
         elif bounds[1] - bounds[0] <= 0.35:
             purity_conf = "medium"
+    if unmapped := sum(bool(_ENSEMBL.fullmatch(g)) for g in tpm):
+        note = f"{unmapped:,} unmapped Ensembl IDs retained by ID and excluded from marker scores."
+        if not _gene_symbols():
+            note += " Install 'flyby[rna]' to enable the gene index."
+        details["warnings"] = (*details.get("warnings", ()), note)
     hla_rna_counts: dict[str, int] = {}
+    if rna_bam is not None and not allele_sequences:
+        raise ValueError("Supply allele_sequences with contextualize_rna or use flyby.run for automatic HLA search")
     if rna_bam is not None and allele_sequences:
         hla_rna_counts, _ = count_allele_reads_from_bam(
             rna_bam,

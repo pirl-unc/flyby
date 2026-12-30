@@ -9,10 +9,9 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from .clonality import write_clonality_tsv
 from .cn import write_cn_segments_tsv
+from .common import dump_yaml
 from .evidence import mutation_table
 from .hla import write_mhc_allele_status_json
 from .models import TumorProfile
@@ -110,12 +109,30 @@ def summary_markdown(p: TumorProfile) -> str:
     if p.preservation != "unknown":
         details.append("FFPE" if p.preservation == "ffpe" else p.preservation)
     details.append(f"Flyby {__version__}")
+    r = p.rna_context
+    rna_only = bool(
+        r
+        and not (
+            p.cn
+            or p.purity.estimate is not None
+            or p.mutations
+            or p.annotated_svs
+            or p.relative_depth
+            or p.cells
+            or inputs & {"tumor_bam", "normal_bam", "somatic_vcf", "coding_vcf", "sv_vcf"}
+            or any(a.dna_reads is not None or a.normal_dna_reads is not None for a in p.hla_immune.alleles)
+        )
+    )
     lines = [
         f"# Flyby · {p.patient_id} / {p.sample_id}",
         "",
         " · ".join(details),
         "",
-        f"**Sample assessment**  {p.qc.get('sample_assessment', 'unassessed').replace('_', ' ')}",
+        (
+            "**RNA only** · Tumor identity and DNA copy number are unresolved."
+            if rna_only
+            else f"**Sample assessment**  {p.qc.get('sample_assessment', 'unassessed').replace('_', ' ')}"
+        ),
         "",
         "This exploratory analysis cannot diagnose or rule out cancer.",
         "",
@@ -149,7 +166,8 @@ def summary_markdown(p: TumorProfile) -> str:
     if ratio is not None:
         lines.append(f"- Normal-to-tumor ALT signal ratio {ratio:.1%}. This cannot identify index hopping by itself.")
     lines.extend(f"- {warning}" for warning in p.warnings)
-    lines.extend(["", "## Purity and copy number", ""])
+    if not rna_only:
+        lines.extend(["", "## Purity and copy number", ""])
     if p.purity.estimate is not None:
         interval = (
             f" · model range {p.purity.lower:.0%}-{p.purity.upper:.0%}"
@@ -159,7 +177,7 @@ def summary_markdown(p: TumorProfile) -> str:
         lines.append(f"DNA purity **{p.purity.estimate:.0%}**{interval} ({p.purity.method.replace('_', ' ')}).")
         if interval:
             lines.append("The range is an uncalibrated sensitivity estimate.")
-    else:
+    elif not rna_only:
         lines.append("DNA purity unresolved.")
     if p.cn:
         c = p.cn
@@ -177,20 +195,38 @@ def summary_markdown(p: TumorProfile) -> str:
                 )
     elif p.relative_depth:
         lines.append(f"[Relative coverage](relative_depth.tsv) in {len(p.relative_depth):,} unmatched bins.")
-    else:
+    elif not rna_only:
         lines.append("No matched copy number profile.")
     lines.extend(["", "## Expression and composition", ""])
-    r = p.rna_context
-    if r:
+    if r and r.gene_tpm:
+        measured = sum(g.rna_tpm is not None for g in p.hla_immune.immune_genes)
+        lines.append(
+            f"Bulk RNA · {len(r.gene_tpm):,} genes, including {measured} of "
+            f"{len(p.hla_immune.immune_genes)} immune panel genes ({r.source})."
+        )
         if r.cancer_type_hint:
             lines.append(f"Supplied cancer type {r.cancer_type_hint}.")
         if r.inferred_cancer_type:
-            lines.append(f"Lineage hint {r.inferred_cancer_type}.")
+            label = "Reference lineage hint" if r.source == "trufflepig" else "Highest scoring marker panel"
+            lines.append(f"{label} {r.inferred_cancer_type}. This is exploratory.")
         if r.rna_purity_estimate is not None:
-            lines.append(f"RNA tumor content estimate {r.rna_purity_estimate:.0%}.")
+            interval = ""
+            if r.purity_range:
+                interval = f", model range {r.purity_range[0]:.0%}-{r.purity_range[1]:.0%}"
+            lines.append(
+                f"RNA tumor content **{r.rna_purity_estimate:.0%}**{interval} "
+                f"({r.rna_purity_confidence} confidence). This estimate depends on the assumed lineage."
+            )
+        elif r.source != "trufflepig":
+            lines.append("Marker scores only. RNA tumor content was not estimated.")
         if r.background_fractions:
             lines.append(
                 "Background RNA fractions · " + ", ".join(f"{k} {v:.1%}" for k, v in r.background_fractions.items())
+            )
+        if r.residual_fraction is not None:
+            lines.append(
+                f"RNA remaining after background subtraction {r.residual_fraction:.1%}. "
+                "The remainder can include unmodeled cell types."
             )
         if r.marker_scores:
             lines.append(
@@ -200,6 +236,15 @@ def summary_markdown(p: TumorProfile) -> str:
         lines.append("Bulk expression includes nonmalignant cells. Marker scores are not cell percentages.")
     else:
         lines.append("Bulk RNA expression unavailable.")
+    if r and r.variant_counts:
+        lines.extend(["", f"[RNA allele counts](rna_variants.tsv) at {len(r.variant_counts):,} sites."])
+        lines.append("RNA evidence alone cannot establish somatic origin.")
+    if support := p.qc.get("rna_support"):
+        if support["dna_sites"]:
+            lines.append(
+                f"RNA counts were available at {support['covered']:,} of {support['dna_sites']:,} DNA sites. "
+                f"{support['with_alt']:,} had at least two ALT reads. Sites without counts remain unassessed."
+            )
     if p.cells:
         sc = p.cells
         lines.append("Cell counts · " + ", ".join(f"{k} {v}" for k, v in sc.sizes.items()))
@@ -257,11 +302,14 @@ def summary_markdown(p: TumorProfile) -> str:
             "sv_disrupted_dna": "structural disruption",
         }.get(a.status, a.status.replace("_", " "))
         detail = " · " + a.evidence_note.replace("_", " ") if a.evidence_note else ""
+        if a.rna_reads is not None:
+            detail += f" · {a.rna_reads:,} RNA reads"
         lines.append(f"- `{a.allele}` · {status}{detail}")
-    lines.extend(["", "## Somatic variants", ""])
+    if not rna_only:
+        lines.extend(["", "## Somatic variants", ""])
     if p.mutations or inputs & {"somatic_vcf", "coding_vcf", "variants"}:
         lines.append(f"{len(p.mutations):,} passing small variants.")
-    else:
+    elif not rna_only:
         lines.append("Small variant calls unavailable.")
     if p.annotated_svs or inputs & {"sv_vcf", "sv_events"}:
         lines.append(f"{len(p.annotated_svs):,} supported structural variants.")
@@ -318,6 +366,15 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
         write_sv_annotations_tsv(p.annotated_svs, root / "sv_annotations.tsv")
     write_mhc_allele_status_json(p.hla_immune, root / "mhc_allele_status.json")
     write_table(root / "mutations.tsv", mutation_table(p))
+    if p.rna_context and p.rna_context.variant_counts:
+        dna = {v.mutation_id for v in p.mutations}
+        write_table(
+            root / "rna_variants.tsv",
+            (
+                {"mutation_id": site, "rna_depth": depth, "rna_alt": alt, "in_dna_calls": site in dna}
+                for site, (depth, alt) in p.rna_context.variant_counts.items()
+            ),
+        )
     write_table(root / "relative_depth.tsv", p.relative_depth)
     write_table(root / "immune_genes.tsv", (g.to_dict() for g in p.hla_immune.immune_genes))
     write_table(root / "hla.tsv", (a.to_dict() for a in p.hla_immune.alleles))
@@ -331,6 +388,6 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
         ("purity_evidence.json", purity_evidence(p)),
     ):
         (root / filename).write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf8")
-    (root / "tumor_state.yaml").write_text(yaml.safe_dump(p.to_dict(), sort_keys=False), encoding="utf8")
+    (root / "tumor_state.yaml").write_text(dump_yaml(p.to_dict()), encoding="utf8")
     (root / "summary.md").write_text(summary_markdown(p), encoding="utf8")
     return root

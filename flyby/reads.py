@@ -273,6 +273,20 @@ def _observed_allele(pr: Any, v: Variant) -> str | None:
     return read.query_sequence[q:stop]
 
 
+# Filter before htslib merges overlapping mates. Otherwise a discarded supplementary
+# alignment can absorb the primary read's base quality and erase the whole fragment.
+_PILEUP_OPTIONS: dict[str, Any] = {
+    "stepper": "samtools",
+    "flag_filter": 0xF04,
+    "ignore_orphans": False,
+    "compute_baq": False,
+    "min_mapping_quality": 20,
+    "min_base_quality": 20,
+    "max_depth": 100000,
+    "truncate": True,
+}
+
+
 def pileup_counts(
     path: str | Path,
     variants: Sequence[Variant],
@@ -301,10 +315,7 @@ def pileup_counts(
                 names[chrom],
                 min(positions),
                 max(positions) + 1,
-                truncate=True,
-                stepper="nofilter",
-                min_base_quality=20,
-                max_depth=100000,
+                **_PILEUP_OPTIONS,
             ):
                 for v in positions.get(col.reference_pos, ()):
                     sites: dict[str, Counter[str]] = defaultdict(Counter)
@@ -368,6 +379,7 @@ def supplement_counts(
     rna: str | Path | None,
     rna_calls: Iterable[Variant] = (),
     *,
+    rna_counts: Mapping[str, tuple[int, int]] | None = None,
     reference_filename: str | Path | None = None,
     bias: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[Variant, ...]:
@@ -391,6 +403,7 @@ def supplement_counts(
         else {}
     )
     r = {v.mutation_id: (v.depth, v.alt_count) for v in rna_calls if v.alt_count is not None}
+    r.update(rna_counts or {})
     r.update({v.mutation_id: (v.rna_depth, v.rna_alt) for v in variants if v.rna_alt is not None})
     if rna:
         unmeasured = [v for v in variants if v.mutation_id not in r]
@@ -445,13 +458,7 @@ def candidate_cell_snvs(
             start = -1
             bases = ""
             spans = sorted(intervals[chrom]) if targets else [(0, bam.get_reference_length(name))]
-            columns = (
-                col
-                for a, b in spans
-                for col in bam.pileup(
-                    name, a, b, truncate=True, stepper="nofilter", min_base_quality=20, max_depth=100000
-                )
-            )
+            columns = (col for a, b in spans for col in bam.pileup(name, a, b, **_PILEUP_OPTIONS))
             for col in columns:
                 if col.nsegments < 6:
                     continue

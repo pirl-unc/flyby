@@ -11,7 +11,7 @@ Start with [input formats](io.md). All flags follow the command name. Files are 
 | `flyby cn` | Depth bins or tumor BAM, optional normal, VCFs, targets, prior | CN segments TSV, or relative depth TSV without a normal |
 | `flyby clone` | Count-supported variants and supplied or estimable purity | Clonality TSV |
 | `flyby sv` | Structural VCF, optional CN evidence | Annotated SV TSV |
-| `flyby rna` | Expression or typed RNA allele measurements | RNA context JSON |
+| `flyby rna` | Expression, RNA VCF, aligned RNA or HLA counts | RNA context JSON |
 | `flyby hla` | Alleles, counts, alignments or other immune evidence | Vaxrank MHC JSON |
 | `flyby cells` | Cell counts, optional reference and barcode evidence | Directory with cell tables and report |
 | `flyby qc` | Reads or other specimen evidence | QC JSON |
@@ -24,12 +24,13 @@ flyby run --screen-yaml screen.yaml --somatic-vcf examples/somatic.vcf -o result
 flyby clone --somatic-vcf examples/somatic.vcf --purity 0.65 -o fit.tsv --quiet
 ```
 
-For screening, only preliminary CN, patient/build, measured allele counts, RNA context and warnings are reusable. Supply original depth bins to refit CN. Repeat assay and preservation settings at integration. Provisional matches are excluded from the confirmed genotype. Use the full run to retain read QC and all somatic records.
+Screens retain preliminary CN, patient, sample, build, measured allele counts, RNA context and warnings. RNA variant counts can be reused at matching DNA sites. Rerun with the RNA BAM to cover new sites. A changed cancer-type hint recomputes the expression model from saved TPM. To switch a marker screen to reference decomposition without a new hint, supply the TPM table again. Supply original depth bins to refit CN. Repeat assay and preservation settings at integration. Provisional RNA matches are stored separately and remain unassessed after integration. Use the full run to retain read QC and all somatic records.
 
 ## Evidence and options
 
 - `--depth-bins` (`--cn-bins`), `--tumor-bam`, `--normal-bam`, `--germline-vcf`, `--targets` and `--bin-size` control DNA input. `--assay` accepts wgs, wes or panel. `--preservation` accepts unknown, fresh, frozen or ffpe.
 - `--somatic-vcf`, `--coding-vcf` and `--sv-vcf` take passing calls. Use `--tumor-sample`, `--normal-sample` and `--rna-sample` for VCF column names. `--sample-id` labels results. `--purity` fixes the DNA fraction. `--min-depth` and `--min-alt` filter clonality fits. `--max-clonality-variants` (`--max-variants`) is a hard budget across distinct mutations with coding priority.
+- `--rna-mode markers` skips reference decomposition. The default `auto` attempts decomposition when enough genes match the reference (default 200) and the RNA extra is available. `--rna-min-genes` changes that minimum. In Python pass `rna_mode="markers"` to `run`, `screen` or `contextualize_rna`.
 - `--expression-tpm` (`--expression-tsv`), `--background-tpm`, `--cancer-type-hint` (`--cancer-type`), `--rna-bam` and `--rna-vcf` supply RNA evidence. `--rna-purity-prior` can constrain a DNA fit. Check sensitivity with `--rna-purity-weight 0`.
 - `--typed-alleles` (`--alleles`) accepts comma-separated names. `--hla-dna-counts`, `--normal-hla-dna-counts` and `--hla-rna-counts` accept JSON files such as `{"A*01:01": 20, "A*02:01": 0}`. `--hla-fasta` overrides the reference for every supplied assay. `--no-infer-hla` turns off blind matching. Add `--include-class-ii` to search DRB1, DQA1, DQB1, DPA1 and DPB1 as well as A, B and C.
 - `--gene-bed` reads one BED4 span per gene. Column four is the gene symbol. It overrides built-in spans and supplies cell gene positions. For a custom MHC contig, provide its actual name, a matching FASTA and typed alleles recognized by MHCgnomes. Human autosome, karyotype and immune-panel assumptions still apply to the other analyses.

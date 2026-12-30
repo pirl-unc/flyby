@@ -442,6 +442,9 @@ class RnaContextResult:
     residual_fraction: float | None = None
     purity_range: tuple[float, float] | None = None
     warnings: tuple[str, ...] = ()
+    provisional_hla_rna_counts: dict[str, int] = field(default_factory=dict)
+    # One (depth, ALT) pair per observed site. Absent sites have no read evidence.
+    variant_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -459,10 +462,12 @@ class ScreenResult:
     warnings: tuple[str, ...] = ()
 
     genome_build: str = "GRCh38"
+    sample_id: str = "tumor"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "flyby.screen.v1",
+            "sample_id": self.sample_id,
             "genome_build": self.genome_build,
             "patient_id": self.patient_id,
             "cn_preliminary": self.cn_preliminary.to_dict() if self.cn_preliminary else None,

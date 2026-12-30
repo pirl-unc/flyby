@@ -2,7 +2,9 @@
 
 import gzip
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
+
+import yaml
 
 MAX_NORMAL_VAF = 0.10
 BUILDS = ("GRCh37", "GRCh38")
@@ -18,6 +20,21 @@ def open_text(path: str | Path) -> IO[str]:
     if str(path).lower().endswith((".gz", ".bgz", ".bgzf")):
         return gzip.open(path, "rt", encoding="utf-8")
     return open(path, encoding="utf-8")
+
+
+def write_document(path: str | Path, text: str) -> None:
+    """Write a JSON or YAML document, matching the reader for gzip paths."""
+    p = Path(path)
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "wt", encoding="utf-8") as stream:
+            stream.write(text)
+    else:
+        p.write_text(text, encoding="utf-8")
+
+
+def dump_yaml(data: dict[str, Any]) -> str:
+    """Prefer libyaml for large expression dictionaries, with safe Python fallback."""
+    return yaml.dump(data, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper), sort_keys=False)
 
 
 def parse_info_map(info_str: str) -> dict[str, str]:

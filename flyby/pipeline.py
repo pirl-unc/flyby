@@ -1,4 +1,4 @@
-"""Orchestration API for (``screen``) and (``integrate``)."""
+"""Profile a specimen from the available evidence or reuse measurements from a screen."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from .cn import (
     load_depth_bins_json,
     profile_cn,
 )
-from .common import MAX_NORMAL_VAF, open_text, validate_build
+from .common import MAX_NORMAL_VAF, dump_yaml, open_text, validate_build, write_document
 from .evidence import clonality_rows, estimate_purity, purity_snvs, sample_qc
 from .hla import count_allele_reads_from_bam, profile_hla
 from .hla_typing import cell_allele_counts, hla_from_alignments
@@ -89,84 +89,45 @@ def screen_dna(
     )
 
 
-def screen(
-    *,
-    patient_id: str = "SAMPLE",
-    depth_bins: Sequence[DepthBin] | str | Path | None = None,
-    expression_tpm: Mapping[str, float] | str | Path | None = None,
-    tumor_bam: str | Path | None = None,
-    normal_bam: str | Path | None = None,
-    rna_bam: str | Path | None = None,
-    allele_sequences: Mapping[str, str] | None = None,
-    cancer_type_hint: str | None = None,
-    genome_build: str = "GRCh38",
-    assay: str = "wgs",
-    preservation: str = "unknown",
-    backend: str = "auto",
-    output_yaml: str | Path | None = None,
-) -> ScreenResult:
-    """Fast early screening over DNA depth/BAF and/or RNA expression (zero somatic VCF needed)."""
-    dna_res = (
-        screen_dna(
-            depth_bins,
-            patient_id=patient_id,
-            assay=assay,
-            preservation=preservation,
-            genome_build=genome_build,
-            tumor_bam=tumor_bam,
-            normal_bam=normal_bam,
-            allele_sequences=allele_sequences,
-            backend=backend,
-        )
-        if depth_bins is not None
-        else None
-    )
-    rna_ctx = (
-        contextualize_rna(
-            expression_tpm,
-            rna_bam=rna_bam,
-            allele_sequences=allele_sequences,
-            cancer_type_hint=cancer_type_hint,
-            genome_build=genome_build,
-            backend=backend,
-        )
-        if expression_tpm is not None
-        else None
+def as_screen(profile: TumorProfile) -> ScreenResult:
+    """Keep measured evidence for integration without promoting inferred HLA to a genotype."""
+    typed = [a for a in profile.hla_immune.alleles if not a.inferred]
+    return ScreenResult(
+        patient_id=profile.patient_id,
+        sample_id=profile.sample_id,
+        genome_build=profile.genome_build,
+        cn_preliminary=profile.cn,
+        rna_context=profile.rna_context,
+        hla_dna_counts={a.allele: a.dna_reads for a in typed if a.dna_reads is not None},
+        normal_hla_dna_counts={a.allele: a.normal_dna_reads for a in typed if a.normal_dna_reads is not None},
+        warnings=profile.warnings,
     )
 
-    if rna_bam and rna_ctx is None:
-        counts = {}
-        if allele_sequences:
-            counts, _ = count_allele_reads_from_bam(
-                rna_bam, allele_sequences, genome_build=genome_build, backend=backend
-            )
-        rna_ctx = RnaContextResult(
-            hla_rna_counts=counts,
-            source="rna_alignment",
-            warnings=() if counts else ("Provide allele sequences for RNA alignment screening.",),
-        )
-    if dna_res is None and rna_ctx is None:
-        raise ValueError("Provide depth bins or expression, or use flyby run for other inputs")
-    result = ScreenResult(
-        patient_id=patient_id,
-        genome_build=genome_build,
-        cn_preliminary=dna_res.cn_preliminary if dna_res else None,
-        hla_dna_counts=dna_res.hla_dna_counts if dna_res else {},
-        normal_hla_dna_counts=dna_res.normal_hla_dna_counts if dna_res else {},
-        rna_context=rna_ctx,
-        warnings=(dna_res.warnings if dna_res else ()) + (rna_ctx.warnings if rna_ctx else ()),
-    )
+
+def screen(
+    inputs: Inputs | None = None,
+    settings: Settings | None = None,
+    *,
+    output_yaml: str | Path | None = None,
+    **kwargs: Any,
+) -> ScreenResult:
+    """Use the same inputs and settings as run, skipping clonality and retaining reusable measurements."""
+    # Historically a Python screen used a supplied sequence panel as the typed alleles.
+    if kwargs.get("allele_sequences") and "typed_alleles" not in kwargs and not (inputs and inputs.typed_alleles):
+        kwargs["typed_alleles"] = tuple(kwargs["allele_sequences"])
+    kwargs["fit_mutations"] = False
+    result = as_screen(run(inputs, settings, **kwargs))
     if output_yaml is not None:
         out = Path(output_yaml)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(yaml.safe_dump(result.to_dict(), sort_keys=False), encoding="utf-8")
+        write_document(out, dump_yaml(result.to_dict()))
     return result
 
 
 def load_screen_yaml(path: str | Path) -> ScreenResult:
     """Load Flyby's screened measurements, preserving unidentifiable CN scales."""
     with open_text(path) as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     if not isinstance(data, dict) or data.pop("schema", None) != "flyby.screen.v1":
         raise ValueError("Expected a flyby.screen.v1 YAML file")
     validate_build(data.get("genome_build", "GRCh38"))
@@ -185,6 +146,16 @@ def load_screen_yaml(path: str | Path) -> ScreenResult:
             rna["warnings"] = tuple(rna.get("warnings", ()))
             if rna.get("purity_range"):
                 rna["purity_range"] = tuple(rna["purity_range"])
+            counts = rna.get("variant_counts", {})
+            for pair in counts.values():
+                if not (
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and all(type(n) is int for n in pair)
+                    and 0 <= pair[1] <= pair[0]
+                ):
+                    raise ValueError("Expected [depth, ALT] for each screened RNA variant")
+            rna["variant_counts"] = {k: tuple(v) for k, v in counts.items()}
             data["rna_context"] = RnaContextResult(**rna)
         data["warnings"] = tuple(data.get("warnings", ()))
         return ScreenResult(**data)
@@ -291,12 +262,15 @@ class Settings:
     loh_dna_fraction_threshold: float = 0.18
     silenced_rna_fraction_threshold: float = 0.08
     silenced_tpm_threshold: float = 1.0
+    rna_mode: str = "auto"
     rna_min_genes: int = 200
     cell_line_cutoff: float = 1.5
     read_limit: int = 50000
     germline_max_sites: int = 20000
 
     def __post_init__(self):
+        if self.rna_mode not in {"auto", "markers"}:
+            raise ValueError("Expected RNA mode auto or markers")
         if self.inferred_sex not in (None, "XX", "XY", "unknown"):
             raise ValueError("Expected XX, XY or unknown")
         if not all(
@@ -331,6 +305,8 @@ def run(
     """Profile one specimen. Flat keywords override the corresponding Inputs or Settings fields."""
     names = {f.name for f in fields(Settings)}
     settings = replace(settings or Settings(), **{k: v for k, v in kwargs.items() if k in names})
+    if inputs is None and isinstance(kwargs.get("screen_result"), ScreenResult):
+        kwargs.setdefault("genome_build", kwargs["screen_result"].genome_build)
     inputs = replace(inputs or Inputs(), **{k: v for k, v in kwargs.items() if k not in names})
     return _profile(inputs, settings, output_dir)
 
@@ -403,7 +379,7 @@ def _metadata(src: Inputs, cfg: Settings):
     return metadata
 
 
-def _somatic_calls(src: Inputs, cfg: Settings, paths: Mapping, warnings: list[str]):
+def _somatic_calls(src: Inputs, cfg: Settings, paths: Mapping, warnings: list[str], rna: RnaContextResult | None):
     events = tuple(src.sv_events or ())
     if src.sv_vcf:
         events = parse_sv_vcf(
@@ -418,22 +394,46 @@ def _somatic_calls(src: Inputs, cfg: Settings, paths: Mapping, warnings: list[st
                 read_variants(path, tumor_sample=src.tumor_sample, normal_sample=src.normal_sample, coding=coding)
             )
     mutations = merge_variants(calls)
-    if src.rna_vcf and not mutations:
-        raise ValueError("An RNA support VCF requires somatic sites for comparison")
+    # Transcript observations can arrive before DNA. Never use them as a DNA call set.
+    rna_counts = dict(rna.variant_counts) if rna else {}
+    if src.rna_vcf:
+        measured = {}
+        skipped = 0
+        for call in read_variants(src.rna_vcf, tumor_sample=src.rna_sample):
+            if call.depth is None or call.alt_count is None:
+                skipped += 1
+                continue
+            measured[call.mutation_id] = (call.depth, call.alt_count)
+        if skipped or not measured:
+            warnings.append(
+                f"RNA VCF yielded {len(measured):,} measured sites. {skipped:,} alleles lacked counts. "
+                "Check FORMAT/AD or DP and AF."
+            )
+        if measured and mutations and not any(v.mutation_id in measured for v in mutations):
+            warnings.append("No RNA VCF alleles matched DNA calls. Check specimen, build and allele normalization.")
+        rna_counts.update(measured)
     bias: dict[str, dict[str, Any]] = {}
-    if mutations and (paths or src.rna_vcf):
+    if mutations and (paths or rna_counts):
         mutations = supplement_counts(
             mutations,
             src.tumor_bam,
             src.normal_bam,
             src.rna_bam,
-            read_variants(src.rna_vcf, tumor_sample=src.rna_sample) if src.rna_vcf else (),
+            rna_counts=rna_counts,
             reference_filename=src.reference_filename,
             bias=bias,
         )
     if (src.somatic_vcf or src.coding_vcf) and not mutations:
         warnings.append("No passing small variants in supplied VCF.")
-    return events, mutations, bias
+    for v in mutations:
+        if v.rna_depth is not None and v.rna_alt is not None:
+            rna_counts[v.mutation_id] = (v.rna_depth, v.rna_alt)
+    if rna_counts or src.rna_vcf or src.rna_bam:
+        rna = replace(
+            rna or RnaContextResult(source="rna_alignment" if src.rna_bam else "rna_variants"),
+            variant_counts=rna_counts,
+        )
+    return events, mutations, bias, rna
 
 
 def _copy_number(
@@ -622,12 +622,17 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         raise ValueError("Expected a positive fit budget")
     if cfg.purity is not None and not 0 < cfg.purity <= 1:
         raise ValueError("purity must be in (0, 1]")
-    if src.screen_result:
+    if previous := src.screen_result:
+        prior_sample = previous.sample_id
+        if src.sample_id == "tumor":
+            src = replace(src, sample_id=prior_sample)
+        elif prior_sample != "tumor" and src.sample_id != prior_sample:
+            raise ValueError("Screen and run sample IDs differ")
         if patient_id == "SAMPLE":
-            patient_id = src.screen_result.patient_id
-        if src.genome_build != src.screen_result.genome_build:
+            patient_id = previous.patient_id
+        if src.genome_build != previous.genome_build:
             raise ValueError("Screen and run genome builds differ")
-        if patient_id != src.screen_result.patient_id:
+        if patient_id != previous.patient_id:
             raise ValueError("Screen and run patients differ")
     if not any(
         x is not None
@@ -636,6 +641,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             src.tumor_bam,
             src.normal_bam,
             src.rna_bam,
+            src.rna_vcf,
             src.somatic_vcf,
             src.coding_vcf,
             src.sv_vcf,
@@ -664,6 +670,14 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         for name, path in (("normal", src.normal_bam), ("tumor", src.tumor_bam), ("rna", src.rna_bam))
         if path
     }
+    if src.rna_bam and any(path and Path(src.rna_bam).samefile(path) for path in (src.tumor_bam, src.normal_bam)):
+        raise ValueError("RNA and DNA alignments are the same file")
+    if (
+        src.rna_vcf
+        and any(path and Path(src.rna_vcf).samefile(path) for path in (src.somatic_vcf, src.coding_vcf))
+        and (not src.rna_sample or not src.tumor_sample or src.rna_sample in {src.tumor_sample, src.normal_sample})
+    ):
+        raise ValueError("For a shared DNA and RNA VCF, select distinct --tumor-sample and --rna-sample columns")
     if src.normal_bam and src.tumor_bam and Path(src.normal_bam).samefile(src.tumor_bam):
         raise ValueError("Tumor and normal BAM are the same file")
     read_stats = {
@@ -730,24 +744,39 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     if src.cell_reference and not src.cell_bam:
         raise ValueError("Cell reference requires a cell BAM")
     rna = src.rna_context or (src.screen_result.rna_context if src.screen_result else None)
-    if src.expression_tpm is not None:
+    expression = src.expression_tpm
+    if (
+        expression is None
+        and rna
+        and rna.gene_tpm
+        and src.cancer_type_hint
+        and (src.cancer_type_hint != rna.cancer_type_hint)
+    ):
+        expression = rna.gene_tpm
+    if expression is not None:
         prior_rna = rna
         rna = contextualize_rna(
-            src.expression_tpm,
+            expression,
             min_genes=cfg.rna_min_genes,
+            rna_mode=cfg.rna_mode,
             cell_line_cutoff=cfg.cell_line_cutoff,
             cancer_type_hint=src.cancer_type_hint,
             genome_build=src.genome_build,
             backend=cfg.backend,
         )
         if prior_rna:
-            rna = replace(rna, hla_rna_counts={**prior_rna.hla_rna_counts, **rna.hla_rna_counts})
-            warnings.extend(prior_rna.warnings)
+            rna = replace(
+                rna,
+                hla_rna_counts=prior_rna.hla_rna_counts,
+                provisional_hla_rna_counts=prior_rna.provisional_hla_rna_counts,
+                variant_counts=prior_rna.variant_counts,
+            )
+            warnings = [w for w in warnings if w not in prior_rna.warnings]
             if src.rna_context:
                 warnings.append("Recomputed RNA context from supplied expression. Retained prior HLA measurements.")
     if rna:
         warnings.extend(rna.warnings)
-    events, mutations, bias = _somatic_calls(src, cfg, paths, warnings)
+    events, mutations, bias, rna = _somatic_calls(src, cfg, paths, warnings, rna)
     cn, estimate = _copy_number(src, cfg, bins, mutations, events, rna, warnings)
     loci = read_gene_bed(src.gene_bed) if src.gene_bed else {}
     annotated = annotate_svs(
@@ -798,6 +827,11 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         dna = dna or counted.get("tumor", {})
         normal = normal or counted.get("normal", {})
         trans = trans or counted.get("rna", {})
+    if not alleles and not hla_paths and rna and rna.provisional_hla_rna_counts:
+        # Keep counts from a blind RNA search provisional across a YAML round trip.
+        trans = rna.provisional_hla_rna_counts
+        alleles = tuple(trans)
+        inferred = True
     hla = profile_hla(
         alleles,
         cn_result=cn,
@@ -817,17 +851,26 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         annotated_svs=annotated,
         genome_build=src.genome_build,
     )
+    if inferred and trans and sum(trans.values()) < cfg.min_allele_reads:
+        warnings.append("Few discriminating RNA reads. HLA candidates cannot resolve genotype or allele loss.")
+    if trans:
+        rna = replace(
+            rna or RnaContextResult(source="rna_allele_counts"),
+            hla_rna_counts={a.allele: a.rna_reads for a in hla.alleles if not a.inferred and a.rna_reads is not None},
+            provisional_hla_rna_counts={
+                a.allele: a.rna_reads for a in hla.alleles if a.inferred and a.rna_reads is not None
+            },
+        )
     sc = _cells(src, cfg, panel, loci, mutations, warnings)
     background = {}
     if src.background_tpm is not None:
-        if not rna:
-            raise ValueError("Background expression requires bulk tumor RNA")
-        ref = (
+        if not rna or not rna.gene_tpm:
+            raise ValueError("Background expression requires bulk tumor RNA TPM")
+        background = (
             load_expression_tpm(src.background_tpm)
             if isinstance(src.background_tpm, (str, Path))
-            else src.background_tpm
+            else validated_tpm(src.background_tpm)
         )
-        background = validated_tpm(ref)
         warnings.append("DNA-based TPM scenarios assume equal RNA yield per cell and a representative background.")
     cluster_folds = {g["gene"]: g["log2_fold"] for g in sc.expression if g["cluster"] == sc.candidate} if sc else {}
     hla = replace(
@@ -845,6 +888,20 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         tumor_cluster=sc.candidate if sc else None,
     )
     warnings.extend(notes)
+    alignment_note = "RNA alignments provide read evidence. Add gene TPM for bulk expression and composition."
+    if rna and rna.gene_tpm:
+        warnings = [w for w in warnings if w != alignment_note]
+    elif src.rna_bam:
+        warnings.append(alignment_note)
+    if rna and (src.rna_bam or src.rna_vcf or rna.variant_counts):
+        covered = sum(bool(v.rna_depth) for v in mutations)
+        qc["rna_support"] = {
+            "dna_sites": len(mutations),
+            "covered": covered,
+            "with_alt": sum((v.rna_alt or 0) >= 2 for v in mutations),
+        }
+        if mutations and not covered:
+            warnings.append("No measured RNA counts at DNA calls. Check coordinates, build and assay coverage.")
     qc["germline_comparison"] = concordance
     qc["snv_bias"] = bias
     if flagged := sum(bool(values["flags"]) for values in bias.values()):

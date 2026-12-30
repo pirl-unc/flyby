@@ -15,7 +15,13 @@ Supply independent sources from the same specimen and genome build. See the [CLI
 
 ### RNA, HLA and QC
 
-A gene table must have a symbol column (`gene_symbol`, `gene_name`, `symbol` or `gene`) and `TPM`. Flyby accepts CSV or TSV, uppercases symbols and keeps the maximum for repeated names. Values must be finite and nonnegative. Omitted genes remain unassessed. Use separately quantified gene-level bulk TPM for composition. An RNA BAM alone supplies read evidence.
+Give one specimen per CSV or TSV. Use a gene symbol column (`gene_symbol`, `gene_name`, `symbol` or `gene`) and `TPM`. Kallisto gene tables with `abundance`, `counts` and `length` use the abundance column as TPM. Counts alone are insufficient. Aggregate transcripts to gene-level TPM first. Flyby uppercases symbols and keeps the maximum for repeated names. Values must be finite and nonnegative. Omitted genes remain unassessed.
+
+For Ensembl gene IDs, install `flyby[rna]` and provide `gene_id`, `ensembl_gene_id` or `ensembl_id`. Flyby prefers explicit gene names, strips Ensembl version suffixes and looks up IDs in Pirlygenes. Unmatched IDs in mixed tables stay in `gene_tpm` for review. An entirely unresolved table of Ensembl IDs raises an error. Supply gene symbols to use the base installation.
+
+An indexed RNA alignment contributes read QC, allele evidence and counts at supplied DNA sites. An RNA VCF may be supplied alone or with DNA calls. Use `--rna-sample` for the RNA column. Shared VCFs require separate explicit DNA and RNA sample names. Measured counts from a screen are reused, with new VCF measurements taking precedence for the same allele. RNA BAM pileups fill missing observations. RNA-only alleles never enter DNA purity or clonality calculations.
+
+`flyby rna` writes an RNA context JSON. `gene_tpm` holds bulk measurements. `variant_counts` maps normalized allele keys to `[depth, ALT]` pairs. `hla_rna_counts` contains supplied or typed measurements. `provisional_hla_rna_counts` separates evidence from blind matching. The output includes warnings and, for an RNA alignment, `read_qc`. `rna_purity_estimate`, `purity_range` and `rna_purity_confidence` describe the reference model. The residual fraction is the share left after background subtraction.
 
 HLA nucleotide FASTA can use names like `>HLA-A*02:01` or IPD headers. A short list of personal references is faster. For automatic matching, provide a panel that includes competitors. Allele counts in Python are plain allele-to-count mappings. Specify an explicit zero for a measured allele with no support. An omitted allele is missing evidence.
 
@@ -47,6 +53,7 @@ Use the exact CB tag values from the alignment, including barcode suffixes. Expl
 | `purity_evidence.json` | Magnetar specimen-level estimates. RNA and DNA have different units. |
 | `cn_segments.tsv` | Matched CN segments in 1-based inclusive coordinates |
 | `relative_depth.tsv` | Unmatched WGS or target depth relative to the nonzero autosomal median |
+| `rna_variants.tsv` | Measured transcript evidence, including RNA-only calls with counts |
 | `mutations.tsv` | Every distinct passing small ALT, counts, RNA support, effects, read bias, CCF and fit status |
 | `clonality.tsv` | Fitted CCFs with PyClone-style columns and canonical Vaxrank dna_ccf |
 | `sv_annotations.tsv` | Structural overlaps, breakends and available CN reconciliation |
@@ -65,6 +72,7 @@ TSV coordinates use 1-based inclusive positions, except cell window positions wh
 |---|---|
 | `cn_segments` | `chrom start end` span the segment. `cn_major cn_minor cn_total` are fitted integer copies. `log2_ratio` is the corrected median and `minor_baf` the minor allele fraction. `loh is_par` are flags. `n_bins` counts segmentation units after any WES pooling. `subclonal_cn` reports continuous CN when it differs from the integer by ≥0.25, which can also reflect noise. |
 | `relative_depth` | `chrom start end depth depth_ratio` give interval, aligned bases per base and ratio to the autosomal median. |
+| `rna_variants` | `mutation_id rna_depth rna_alt in_dna_calls` give the exact allele, RNA counts and whether it appears in the DNA calls. Missing sites cannot establish absence. |
 | `mutations` | `mutation_id chrom pos ref alt` key the allele. `depth alt_count vaf normal_depth normal_alt rna_depth rna_alt` retain counts by assay. `coding effects read_bias` describe annotation and QC. `cn_source normal_cn cn_total cn_major cn_minor` describe dosage. `fit_status cluster_id ccf cellular_prevalence_std cluster_probability` describe the model. `ccf_single_copy ccf_sensitivity_low ccf_sensitivity_high` are conditional estimates. |
 | `clonality` | `mutation_id sample_id cluster_id` identify observed assignments. `cellular_prevalence` and `dna_ccf` are the same estimate. `cellular_prevalence_std` is posterior spread. `cluster_assignment_prob` is assignment probability. `source_tool` identifies Flyby. |
 | `sv_annotations` | `sv_id chrom1 pos1 chrom2 pos2 svtype haplotype is_unmated` describe breakends. `support_reads vaf normal_support normal_vaf` describe evidence. `left_cn right_cn delta_cn` refer to breakend one, `mate_cn` to the second. `jcn sv_ccf cn_consistent` describe reconciliation. `event_class cluster_id affected_genes immune_impact` are exploratory labels. |

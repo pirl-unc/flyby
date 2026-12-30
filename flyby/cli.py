@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import fields, replace
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +14,9 @@ import yaml
 
 from .clonality import write_clonality_tsv
 from .cn import write_cn_segments_tsv
-from .common import BUILDS, open_text
-from .models import RnaContextResult, ScreenResult, TumorProfile
-from .pipeline import Settings, load_screen_yaml, run
+from .common import BUILDS, dump_yaml, open_text, write_document
+from .models import TumorProfile
+from .pipeline import Settings, as_screen, load_screen_yaml, run
 from .sv import write_sv_annotations_tsv
 from .version import __version__
 
@@ -84,7 +84,12 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
     ):
         dna.add_argument("--" + name)
     rna = p.add_argument_group("RNA and MHC")
-    rna.add_argument("--expression-tpm", "--expression-tsv", help="Gene symbol and TPM table.")
+    rna.add_argument("--expression-tpm", "--expression-tsv", help="Gene-level TPM or Kallisto gene abundance table.")
+    rna.add_argument(
+        "--rna-mode",
+        choices=("auto", "markers"),
+        help="Use markers for a quick first look. Auto adds reference decomposition when available.",
+    )
     rna.add_argument("--cancer-type-hint", "--cancer-type")
     rna.add_argument("--typed-alleles", "--alleles", type=parse_alleles_arg, help="Comma-separated typed alleles.")
     for name in ("rna-bam", "rna-vcf", "rna-sample", "background-tpm", "hla-fasta"):
@@ -116,6 +121,7 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
     for field in fields(Settings):
         if field.name in {
             "include_class_ii",
+            "rna_mode",
             "fit_mutations",
             "scan_depth",
             "assay",
@@ -148,32 +154,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _screen(p: TumorProfile) -> ScreenResult:
-    # A provisional reference match must never re-enter as a confirmed genotype.
-    alleles = [a for a in p.hla_immune.alleles if not a.inferred]
-    rna = p.rna_context
-    rna_counts = {a.allele: a.rna_reads for a in alleles if a.rna_reads is not None}
-    if rna_counts:
-        rna = replace(rna or RnaContextResult(source="rna_alignment"), hla_rna_counts=rna_counts)
-    return ScreenResult(
-        patient_id=p.patient_id,
-        genome_build=p.genome_build,
-        cn_preliminary=p.cn,
-        rna_context=rna,
-        hla_dna_counts={a.allele: a.dna_reads for a in alleles if a.dna_reads is not None},
-        normal_hla_dna_counts={a.allele: a.normal_dna_reads for a in alleles if a.normal_dna_reads is not None},
-        warnings=p.warnings,
-    )
-
-
 def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
     if cmd == "screen":
-        return _screen(p).to_dict()
+        return as_screen(p).to_dict()
     if cmd == "rna":
-        rna = _screen(p).rna_context
+        rna = p.rna_context
         if not rna:
             raise ValueError("Provide gene TPM or RNA allele evidence")
-        return rna.to_dict()
+        result = rna.to_dict()
+        result["warnings"] = list(p.warnings)
+        if stats := p.qc.get("read_qc", {}).get("rna"):
+            result["read_qc"] = stats
+        return result
     if cmd == "cn":
         if not p.cn:
             if not p.relative_depth:
@@ -212,6 +204,11 @@ def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
         "patient_id": p.patient_id,
         "assessment": p.qc["sample_assessment"],
         "purity": p.purity.estimate,
+        "rna_content": p.rna_context.rna_purity_estimate if p.rna_context else None,
+        "rna_content_range": p.rna_context.purity_range if p.rna_context else None,
+        "rna_method": p.rna_context.source if p.rna_context else None,
+        "rna_genes": len(p.rna_context.gene_tpm) if p.rna_context else 0,
+        "rna_sites": len(p.rna_context.variant_counts) if p.rna_context else 0,
         "n_mutations": len(p.mutations),
         "n_segments": len(p.cn.segments) if p.cn else 0,
         "n_hla_alleles": len(p.hla_immune.alleles),
@@ -256,13 +253,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             options["fit_mutations"] = False
         profile = run(**options)
         payload = _result(profile, cmd, out)
-        text = (
-            yaml.safe_dump(payload, sort_keys=False)
-            if cmd == "screen"
-            else json.dumps(payload, indent=2, allow_nan=False) + "\n"
-        )
+        text = dump_yaml(payload) if cmd == "screen" else json.dumps(payload, indent=2, allow_nan=False) + "\n"
         if out and cmd in {"rna", "screen", "hla", "qc"}:
-            Path(out).write_text(text, encoding="utf-8")
+            write_document(out, text)
         elif not quiet:
             sys.stdout.write(text)
     except (ValueError, TypeError, KeyError, IndexError, OSError, ImportError, RuntimeError, yaml.YAMLError) as exc:

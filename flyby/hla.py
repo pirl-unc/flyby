@@ -621,7 +621,7 @@ def profile_hla(
         if set(muts) & normal_supported:
             summary_bits.append("normal_support")
         if tpm is not None:
-            summary_bits.append(f"tpm={tpm:.1f}")
+            summary_bits.append(f"tpm={tpm:g}")
 
         immune_rows.append(
             ImmuneGeneDisruption(
@@ -634,7 +634,7 @@ def profile_hla(
                 homozygous_deletion=homdel,
                 somatic_variants=muts,
                 disrupting_svs=svs,
-                rna_tpm=round(tpm, 3) if tpm is not None else None,
+                rna_tpm=tpm,
                 potential_disruption=disrupted,
                 potential_loss_of_function=lof,
                 expressed_variants=tuple(m for m in muts if m in transcribed),

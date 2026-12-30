@@ -292,3 +292,57 @@ def test_germline_x_baf_swap_and_gc(tmp_path):
     from flyby import purity_evidence
 
     assert purity_evidence(p)["estimates"][0]["qc"]["status"] == "fail"
+
+
+def test_rna_bam_only_cli_and_screen_preserve_provisional_counts(tmp_path):
+    import json
+
+    import flyby
+    from flyby.cli import main
+
+    b = bam(tmp_path / "rna.bam", [A] * 25 + [B] * 5, chrom="6", start=29942001)
+    refs = tmp_path / "refs.fa"
+    refs.write_text(f">HLA-A*01:01\n{A}\n>HLA-A*02:01\n{B}\n")
+    args = ["--rna-bam", str(b), "--hla-fasta", str(refs), "--backend", "numpy"]
+    out = tmp_path / "rna.json"
+    assert main(["rna", *args, "-o", str(out)]) == 0
+    ctx = json.loads(out.read_text())
+    assert ctx["read_qc"]["primary_reads"] == 30
+    assert ctx["hla_rna_counts"] == {}
+    assert sorted(ctx["provisional_hla_rna_counts"].values()) == [5, 25]
+    screen = tmp_path / "screen.yaml"
+    assert main(["screen", *args, "-o", str(screen)]) == 0
+    result = flyby.run(screen_result=flyby.load_screen_yaml(screen), expression_tpm={"B2M": 4})
+    assert len(result.hla_immune.alleles) == 2 and all(a.inferred for a in result.hla_immune.alleles)
+    assert not any("Add gene TPM" in w for w in result.warnings)
+    assert sorted(a.rna_reads for a in result.hla_immune.alleles) == [5, 25]
+    assert all(a["status"] == "unresolvable" for a in result.hla_immune.to_vaxrank_mhc_allele_status()["alleles"])
+    untyped = flyby.screen(rna_bam=b, infer_hla=False)
+    assert untyped.rna_context.gene_tpm == {}
+    assert "Bulk RNA expression unavailable" in flyby.summary_markdown(flyby.run(screen_result=untyped))
+    with pytest.raises(ValueError, match="same file"):
+        flyby.run(tumor_bam=b, rna_bam=b)
+
+
+def test_overlap_removal_must_follow_primary_and_mapq_filters(tmp_path):
+    """A discarded mate must never absorb the base quality of a usable primary alignment."""
+    pysam = pytest.importorskip("pysam")
+    path = tmp_path / "split.bam"
+    with pysam.AlignmentFile(str(path), "wb", header={"SQ": [{"SN": "1", "LN": 500}]}) as out:
+        for mate in (0, 1):
+            for i in range(30):
+                read = pysam.AlignedSegment()
+                read.query_name = f"fragment{i}"
+                read.query_sequence = "T" * 50
+                read.query_qualities = [35] * 50
+                read.flag = 147 if mate else (99 | 2048 if i < 10 else 99)
+                read.reference_id = read.next_reference_id = 0
+                read.reference_start = 10 * mate
+                read.next_reference_start = 10 * (1 - mate)
+                read.template_length = -60 if mate else 60
+                read.cigarstring = "50M"
+                read.mapping_quality = 0 if not mate and 10 <= i < 20 else 60
+                out.write(read)
+    pysam.index(str(path))
+    # Ten split pairs, ten low-MAPQ mates and ten ordinary overlapping pairs.
+    assert pileup_counts(path, [Variant("1", 25, "A", "T")])["bulk"]["chr1:25:A:T"] == (30, 30)

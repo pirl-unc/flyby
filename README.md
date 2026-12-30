@@ -6,6 +6,29 @@ Flyby is exploratory research software for human GRCh37 and GRCh38 data. It cann
 
 Install from [PyPI](https://pypi.org/project/flyby/) with `pip install flyby` or add extras such as `pip install 'flyby[bam,rna]'`.
 
+## How to use Flyby
+
+Use `flyby run` for **one specimen**. Give it the measurements you have, open `summary.md`, then check the observations in the linked tables. You can add evidence on a later run. Keep runs in separate directories so an earlier result is always available for comparison.
+
+**Start with RNA.** For a quick look at gene expression, including immune panel coverage, measured zeros and relative expression, use the marker mode.
+
+```sh
+flyby run --sample-id biopsy --expression-tpm genes.tsv --rna-mode markers -o out/rna
+```
+
+A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an offline Ensembl gene index, broader panels and reference models. Omit `--rna-mode markers` to enable reference decomposition when available. Read the model range and lineage assumption alongside the RNA estimate. A marker score, an RNA fraction and a DNA tumor cell fraction answer different questions.
+
+**Add DNA and RNA reads.** To check which DNA variants have support in transcripts, use calls and an indexed RNA alignment from the same specimen and build. Add `--alleles` if known. For a quick offline run without a reference panel, skip HLA candidate search.
+
+```sh
+flyby run --sample-id biopsy --expression-tpm genes.tsv --somatic-vcf somatic.vcf.gz \
+  --rna-bam rna.bam --no-infer-hla -o out/joint
+```
+
+Look in `mutations.tsv` for DNA sites and their RNA counts. A blank count is missing evidence. Zero ALT reads with positive depth means the site was measured. Check `immune_genes.tsv` for gene expression alongside possible disruption. Add matched depth bins for copy number and to refine DNA purity and clonality.
+
+**Use the other commands when you need a specific artifact.** `flyby rna` produces JSON for other software. `flyby screen` saves preliminary evidence as YAML, useful if calls arrive later. Supply the RNA alignment again to measure any new DNA sites. An RNA BAM by itself supplies read QC and potential HLA evidence. Gene-level TPM is needed for bulk expression.
+
 ## Try it
 
 From this checkout in a Python 3.11+ environment, run the synthetic example.
@@ -45,7 +68,7 @@ print(flyby.summary_markdown(sample))
 | Somatic sites | `--somatic-vcf calls.vcf.gz` | Allele counts, consequences and conditional clonality where supported. |
 | Additional calls | `--coding-vcf coding.vcf --sv-vcf structural.vcf` | Merge duplicate alleles, annotate SVs and guide segmentation. |
 | Expression | `--expression-tsv genes.tsv` | Immune genes and marker scores. Add `--background-tpm control.tsv` for mixture scenarios. |
-| RNA allele evidence | `--rna-bam rna.bam` or `--rna-vcf rna.vcf` | Read support at DNA variant sites. RNA BAM can also give HLA balance. |
+| RNA allele evidence | `--rna-bam rna.bam` or `--rna-vcf rna.vcf` | Read support at DNA variant sites. An RNA VCF can arrive first. RNA BAM can also give HLA balance. |
 | HLA | `--alleles 'HLA-A*01:01,HLA-A*02:01' --hla-fasta alleles.fa` | Count discriminating reads in available DNA and RNA alignments. |
 | Single cells | `--cells cells.h5ad --reference-cluster immune` | Cluster expression, relative dosage windows with gene positions and candidate tumor clusters. |
 | Barcoded alignments | `--cell-bam cells.bam --cell-reference genome.fa` with cells | Count known alleles and discover candidate RNA mismatches. The optional FASTA enables a full scan. |

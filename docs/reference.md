@@ -46,6 +46,11 @@ inputs = flyby.Inputs(patient_id="demo", somatic_vcf="examples/somatic.vcf")
 settings = flyby.Settings(assay="wes", backend="numpy", min_depth=12)
 profile = flyby.run(inputs, settings, expression_tpm="examples/expression.tsv")
 print(profile.qc["sample_assessment"], profile.purity.to_dict())
+print(flyby.hla_expression(profile)["HLA-B"])
+
+# Independent marker screen, no reference decomposition
+lineage = flyby.estimate_lineage("examples/expression.tsv")
+print(lineage["status"], lineage["leading_panel"], lineage["evidence"])
 ```
 
 `run` returns a `TumorProfile` and only writes files if you pass `output_dir`. Flat keywords override the corresponding `Inputs` and `Settings` fields. Use `help(flyby.Settings)` for all thresholds. Input records include `DepthBin`, `Variant`, `SvEvent` and `CellData`. Records are defined in `flyby.models`. Container objects expose ordinary Python dictionaries, lists and matrices. Treat these as read-only while reusing a result.

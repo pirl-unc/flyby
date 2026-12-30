@@ -15,6 +15,8 @@ Supply independent sources from the same specimen and genome build. See the [CLI
 
 ### RNA, HLA and QC
 
+The `flyby rna` JSON separates `lineage` from the reference model and the supplied cancer type. See the [marker rules](technical-report.md#interpretation). `hla_expression` is keyed by HLA gene. Each entry has gene-level `tpm`, allele read `counts`, `shares` of assigned reads and a `status`. Empty shares mean the comparison was unavailable. Null is missing and zero is measured. `hla.tsv` retains the raw observations and fractions, including low-support evidence. Avoid converting the read shares to allele TPM. The fraction of reads that cover discriminating sequence can differ between alleles and libraries.
+
 Give one specimen per CSV or TSV. Use a gene symbol column (`gene_symbol`, `gene_name`, `symbol` or `gene`) and `TPM`. Kallisto gene tables with `abundance`, `counts` and `length` use the abundance column as TPM. Counts alone are insufficient. Aggregate transcripts to gene-level TPM first. Flyby uppercases symbols and keeps the maximum for repeated names. Values must be finite and nonnegative. Omitted genes remain unassessed.
 
 For Ensembl gene IDs, install `flyby[rna]` and provide `gene_id`, `ensembl_gene_id` or `ensembl_id`. Flyby prefers explicit gene names, strips Ensembl version suffixes and looks up IDs in Pirlygenes. Unmatched IDs in mixed tables stay in `gene_tpm` for review. An entirely unresolved table of Ensembl IDs raises an error. Supply gene symbols to use the base installation.
@@ -53,6 +55,7 @@ Use the exact CB tag values from the alignment, including barcode suffixes. Expl
 | `purity_evidence.json` | Magnetar specimen-level estimates. RNA and DNA have different units. |
 | `cn_segments.tsv` | Matched CN segments in 1-based inclusive coordinates |
 | `relative_depth.tsv` | Unmatched WGS or target depth relative to the nonzero autosomal median |
+| `lineage.tsv` | Supported panels with `kind`, `panel`, median log2(TPM + 1) `score`, positive markers `measured` (including measured zeros), `panel_size` and comma-separated genes above threshold in `support` |
 | `rna_variants.tsv` | Measured transcript evidence, including RNA-only calls with counts |
 | `mutations.tsv` | Every distinct passing small ALT, counts, RNA support, effects, read bias, CCF and fit status |
 | `clonality.tsv` | Fitted CCFs with PyClone-style columns and canonical Vaxrank dna_ccf |

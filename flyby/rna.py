@@ -196,6 +196,130 @@ def marker_panels() -> dict[str, list[str]]:
     return {str(cell): sorted(set(rows["Symbol"].str.upper())) for cell, rows in frame.groupby("Cell_Type")}
 
 
+# Marker names describe the observed biology. Keep project codes only as legacy hints.
+_BUILTIN_LABELS = {
+    "SKCM": "MELANOCYTIC",
+    "LUAD": "PULMONARY",
+    "LUSC": "SQUAMOUS_PROGRAM",
+    "COAD": "INTESTINAL",
+    "BRCA": "MAMMARY",
+    "PRAD": "PROSTATE",
+    "LIHC": "HEPATIC",
+    "KIRC": "RENAL",
+    "PAAD": "DUCTAL",
+    "GBM": "NEURAL_GLIAL",
+}
+
+
+def _legacy_marker_hint(source: str, lead: str, families: list[str]) -> str | None:
+    """Restrict project codes to a single compatible marker panel, never a shared program."""
+    if len(families) != 1:
+        return None
+    family = families[0]
+    if source == "builtin":
+        return next((code for code, label in _BUILTIN_LABELS.items() if label == lead and code != "LUSC"), None)
+    if family == lead == "MELANOCYTIC":
+        return "SKCM"
+    if lead == "EPITHELIAL":
+        code = {"PROSTATE": "PRAD", "CRC": "COAD"}.get(family, family)
+        if code in FALLBACK_LINEAGE_PANELS and code != "LUSC":
+            return code
+    return None
+
+
+@lru_cache(maxsize=1)
+def _lineage_panels():
+    """Load small marker sets only. Keep shared programs separate from organ-specific markers."""
+    try:
+        pg = importlib.import_module("pirlygenes.gene_sets_cancer")
+        compartments = pg.cancer_compartment_panels()
+        programs = pg.cancer_supertype_panels()
+        families = pg.cancer_family_panels_df()
+    except (ImportError, AttributeError):
+        return "builtin", [
+            ("family", _BUILTIN_LABELS[code], genes, (), ()) for code, genes in FALLBACK_LINEAGE_PANELS.items()
+        ]
+    panels = []
+    for kind, groups in (
+        ("compartment", compartments),
+        ("program", programs),
+    ):
+        for name, genes in groups.items():
+            panels.append((kind, str(name), tuple(g.upper() for g in genes), (), ()))
+    for name, rows in families.groupby("Family"):
+        symbols = rows["Symbol"].str.upper()
+        roles = rows["role"]
+        panels.append(
+            (
+                "family",
+                str(name),
+                tuple(symbols[roles != "negative"]),
+                tuple(symbols[roles == "anchor"]),
+                tuple(symbols[roles == "negative"]),
+            )
+        )
+    return "pirlygenes", panels
+
+
+def _lineage(tpm: Mapping[str, float]) -> dict[str, Any]:
+    source, panels = _lineage_panels()
+    # Avoid interpreting a flat, high expression background as multiple lineages.
+    floor = max(2.0, 4 * statistics.median(tpm.values())) if len(tpm) >= 200 else 2.0
+    evidence: list[dict[str, Any]] = []
+    for kind, name, genes, anchors, negative in panels:
+        observed = [g for g in genes if g in tpm]
+        if len(observed) < 3:
+            continue
+        active = sorted((g for g in observed if tpm[g] >= floor), key=lambda g: (-tpm[g], g))
+        if len(active) < 3 or 2 * len(active) < len(observed):
+            continue
+        # Generic keratins or infiltrating cells alone must not pick a specific primary site.
+        if kind == "family" and source == "pirlygenes":
+            contrary = max(floor, statistics.median(tpm[g] for g in observed))
+            if len(set(active).intersection(anchors)) < 2 or any(tpm.get(g, 0) >= contrary for g in negative):
+                continue
+        evidence.append(
+            {
+                "kind": kind,
+                "panel": name,
+                "score": round(statistics.median(math.log2(1 + tpm[g]) for g in observed), 3),
+                "measured": len(observed),
+                "panel_size": len(genes),
+                "support": active,
+            }
+        )
+    evidence.sort(key=lambda x: (-x["score"], x["panel"]))
+    broad = [e for e in evidence if e["kind"] == ("compartment" if source == "pirlygenes" else "family")]
+    status = "unresolved"
+    lead = None
+    hint = None
+    if broad:
+        if len(broad) >= 2 and broad[0]["score"] - broad[1]["score"] < 1:
+            status = "mixed"
+        else:
+            status = "supported" if len(tpm) >= 200 else "limited"
+            lead = broad[0]["panel"]
+            hint = _legacy_marker_hint(source, lead, [e["panel"] for e in evidence if e["kind"] == "family"])
+    return {
+        "source": source,
+        "status": status,
+        "leading_panel": lead,
+        "type_hint": hint,
+        "threshold_tpm": floor,
+        "evidence": evidence,
+    }
+
+
+def estimate_lineage(expression_tpm: Mapping[str, float] | str | Path) -> dict[str, Any]:
+    """Screen bulk expression for coherent marker programs without a purity fit or a cancer-type hint."""
+    tpm = (
+        load_expression_tpm(expression_tpm)
+        if isinstance(expression_tpm, (str, Path))
+        else validated_tpm(expression_tpm)
+    )
+    return _lineage(tpm)
+
+
 def contextualize_rna(
     expression_tpm: Mapping[str, float] | str | Path,
     *,
@@ -263,18 +387,12 @@ def contextualize_rna(
             details["warnings"] = ("Using marker scores only. Install 'flyby[rna]' for RNA decomposition.",)
         except (ValueError, KeyError, IndexError, RuntimeError, OSError) as exc:
             details["warnings"] = (f"RNA decomposition unavailable ({exc}). Reporting marker scores only.",)
+    lineage = _lineage(tpm)
+    # A supplied type conditions the reference model. It must never become independent evidence.
     inferred_ct = details.get("type") if not cancer_type_hint else None
     purity_est = details.get("estimate")
-    if inferred_ct is None and not cancer_type_hint:
-        best_ct: str | None = None
-        best_score = -1.0
-        for code, panel in FALLBACK_LINEAGE_PANELS.items():
-            sc = panel_log2_score(tpm, panel)
-            if sc is not None and sc > best_score and sum(g in tpm for g in panel) >= 2:
-                best_score = sc
-                best_ct = code
-        if best_ct is not None and best_score >= 2.0:
-            inferred_ct = best_ct
+    if source != "trufflepig" and not cancer_type_hint:
+        inferred_ct = lineage.get("type_hint")
 
     if not any(g in tpm for g in curated):
         details["warnings"] = (
@@ -314,6 +432,7 @@ def contextualize_rna(
 
     return RnaContextResult(
         inferred_cancer_type=inferred_ct,
+        lineage=lineage,
         rna_purity_estimate=purity_est,
         rna_purity_confidence=purity_conf,
         is_cell_line_like=is_cell_line,

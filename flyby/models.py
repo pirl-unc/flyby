@@ -445,6 +445,7 @@ class RnaContextResult:
     provisional_hla_rna_counts: dict[str, int] = field(default_factory=dict)
     # One (depth, ALT) pair per observed site. Absent sites have no read evidence.
     variant_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    lineage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

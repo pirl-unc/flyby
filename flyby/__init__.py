@@ -111,10 +111,10 @@ from .pipeline import screen_dna as screen_dna
 from .reads import depth_from_bams as depth_from_bams
 from .reads import pileup_counts as pileup_counts
 from .reads import read_qc
+from .report import hla_expression, write_profile
 from .report import purity_evidence as purity_evidence
 from .report import summary_markdown as summary_markdown
-from .report import write_profile
-from .rna import contextualize_rna
+from .rna import contextualize_rna, estimate_lineage
 from .rna import expression_sensitivity as expression_sensitivity
 from .rna import load_expression_tpm as load_expression_tpm
 from .singlecell import CellData, profile_cells
@@ -140,7 +140,9 @@ __all__ = [
     "__version__",
     "annotate_svs",
     "contextualize_rna",
+    "estimate_lineage",
     "fit_clonality",
+    "hla_expression",
     "load_screen_yaml",
     "profile_cells",
     "profile_cn",

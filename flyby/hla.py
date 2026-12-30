@@ -547,7 +547,7 @@ def profile_hla(
                 note_parts.append("low_bulk_expression")
             if d_frac is not None:
                 note_parts.append(f"dna_frac={d_frac:.3f}")
-            if r_frac is not None:
+            if r_frac is not None and rna_ok and not inferred and len(unique_alleles) == 2:
                 note_parts.append(f"rna_frac={r_frac:.3f}")
             allele_calls.append(
                 HlaAlleleCall(

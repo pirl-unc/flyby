@@ -100,6 +100,101 @@ def write_table(path: Path, rows: Iterable[dict[str, Any]]) -> None:
             writer.writerow({k: ",".join(map(str, v)) if isinstance(v, (list, tuple)) else v for k, v in row.items()})
 
 
+def hla_expression(profile: TumorProfile) -> dict[str, dict[str, Any]]:
+    """Separate measured gene abundance from relative support among two typed alleles."""
+    measured = {g.gene: g.rna_tpm for g in profile.hla_immune.immune_genes}
+    expression = profile.rna_context.gene_tpm if profile.rna_context else {}
+    minimum = profile.metadata.get("settings", {}).get("min_allele_reads", 20)
+    calls = profile.hla_immune.alleles
+    genes = {"HLA-A", "HLA-B", "HLA-C"} | {a.gene for a in calls if a.rna_reads is not None}
+    result = {}
+    for gene in sorted(genes):
+        alleles = [a for a in calls if a.gene == gene]
+        counts = {a.allele: a.rna_reads for a in alleles}
+        total = sum(v for v in counts.values() if v is not None)
+        shares = {}
+        if not alleles:
+            status = "untyped"
+        elif any(a.inferred for a in alleles):
+            status = "provisional typing"
+        elif len(counts) != 2:
+            status = "requires two distinct alleles"
+        elif any(v is None for v in counts.values()):
+            status = "missing counts"
+        elif total < max(1, minimum):
+            status = "insufficient reads"
+        else:
+            status = "measured"
+            shares = {k: v / total for k, v in counts.items() if v is not None}
+        result[gene] = {
+            "tpm": expression.get(gene, measured.get(gene)),
+            "counts": counts,
+            "shares": shares,
+            "status": status,
+        }
+    return result
+
+
+def _rna_tables(profile: TumorProfile) -> list[str]:
+    rna = profile.rna_context
+    if not rna:
+        return []
+    lines = []
+    if rna.lineage:
+        info = rna.lineage
+        label = info["leading_panel"]
+        if label:
+            label = label.replace("_", " ").lower()
+            suffix = " (limited panel coverage)" if info["status"] == "limited" else ""
+            lines.extend(["", f"**Leading RNA marker panel** · {label}{suffix}."])
+        elif info["status"] == "mixed":
+            lines.extend(["", "**Mixed lineage signals** · No single leading panel."])
+        else:
+            lines.extend(["", "Lineage unresolved from the measured markers."])
+        if info["evidence"]:
+            lines.extend(["", "| Marker panel | Score | Supporting genes |", "|---|---:|---|"])
+            seen = set()
+            for row in info["evidence"]:
+                if row["panel"] in seen:
+                    continue
+                seen.add(row["panel"])
+                name = row["panel"].replace("_", " ").lower()
+                lines.append(f"| {name} | {row['score']:.2f} | {', '.join(row['support'])} |")
+            lines.extend(
+                [
+                    "",
+                    "Scores are median log2(TPM + 1). Bulk marker signals can come from multiple "
+                    "cell types and cannot establish tissue of origin. [Panel evidence](lineage.tsv)",
+                ]
+            )
+    return lines
+
+
+def _hla_table(profile: TumorProfile) -> list[str]:
+    levels = hla_expression(profile)
+    if not any(row["tpm"] is not None or any(n is not None for n in row["counts"].values()) for row in levels.values()):
+        return []
+    lines = ["| Gene | Bulk TPM | Allele-specific RNA |", "|---|---:|---|"]
+    for gene, row in levels.items():
+        tpm = "unmeasured" if row["tpm"] is None else f"{row['tpm']:.5g}"
+        text = row["status"]
+        if row["shares"]:
+            text = ", ".join(
+                f"`{allele}` {share:.1%} ({row['counts'][allele]:,})" for allele, share in row["shares"].items()
+            )
+        lines.append(f"| {gene} | {tpm} | {text} |")
+    lines.append("")
+    if any(row["shares"] for row in levels.values()):
+        lines.extend(
+            [
+                "Percentages use reads assigned to each typed pair. Mapping and reference bias can affect "
+                "these shares. Bulk TPM covers the whole gene.",
+                "",
+            ]
+        )
+    return lines
+
+
 def summary_markdown(p: TumorProfile) -> str:
     """Generate a compact summary, with the evidence limitations next to the findings."""
     inputs = set(p.metadata.get("inputs", []))
@@ -206,9 +301,8 @@ def summary_markdown(p: TumorProfile) -> str:
         )
         if r.cancer_type_hint:
             lines.append(f"Supplied cancer type {r.cancer_type_hint}.")
-        if r.inferred_cancer_type:
-            label = "Reference lineage hint" if r.source == "trufflepig" else "Highest scoring marker panel"
-            lines.append(f"{label} {r.inferred_cancer_type}. This is exploratory.")
+        if r.inferred_cancer_type and (r.source == "trufflepig" or not r.lineage):
+            lines.append(f"Exploratory model hint {r.inferred_cancer_type}.")
         if r.rna_purity_estimate is not None:
             interval = ""
             if r.purity_range:
@@ -236,6 +330,7 @@ def summary_markdown(p: TumorProfile) -> str:
         lines.append("Bulk expression includes nonmalignant cells. Marker scores are not cell percentages.")
     else:
         lines.append("Bulk RNA expression unavailable.")
+    lines.extend(_rna_tables(p))
     if r and r.variant_counts:
         lines.extend(["", f"[RNA allele counts](rna_variants.tsv) at {len(r.variant_counts):,} sites."])
         lines.append("RNA evidence alone cannot establish somatic origin.")
@@ -270,6 +365,7 @@ def summary_markdown(p: TumorProfile) -> str:
         if links:
             lines.extend(["", " · ".join(links)])
     lines.extend(["", "## Immune genes and HLA", ""])
+    lines.extend(_hla_table(p))
     genes = p.hla_immune.immune_genes
     for title, group in [
         (
@@ -365,6 +461,8 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
     if p.annotated_svs:
         write_sv_annotations_tsv(p.annotated_svs, root / "sv_annotations.tsv")
     write_mhc_allele_status_json(p.hla_immune, root / "mhc_allele_status.json")
+    if p.rna_context and p.rna_context.lineage:
+        write_table(root / "lineage.tsv", p.rna_context.lineage["evidence"])
     write_table(root / "mutations.tsv", mutation_table(p))
     if p.rna_context and p.rna_context.variant_counts:
         dna = {v.mutation_id for v in p.mutations}

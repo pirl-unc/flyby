@@ -18,6 +18,13 @@ flyby run --sample-id biopsy --expression-tpm genes.tsv --rna-mode markers -o ou
 
 A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an offline Ensembl gene index, broader panels and reference models. Omit `--rna-mode markers` to enable reference decomposition when available. Read the model range and lineage assumption alongside the RNA estimate. A marker score, an RNA fraction and a DNA tumor cell fraction answer different questions.
 
+The summary shows the strongest lineage marker panels and the genes behind them. HLA-A, HLA-B and HLA-C have a dedicated table. Gene TPM measures total abundance. To see the fraction of assigned RNA reads for each allele, add an indexed RNA alignment and the typed pair, or a JSON file of allele counts.
+
+```sh
+flyby run --expression-tpm genes.tsv --rna-mode markers --rna-bam rna.bam \
+  --typed-alleles 'B*08:01,B*40:02' --hla-fasta hla_nuc.fasta -o out/typed
+```
+
 **Add DNA and RNA reads.** To check which DNA variants have support in transcripts, use calls and an indexed RNA alignment from the same specimen and build. Add `--alleles` if known. For a quick offline run without a reference panel, skip HLA candidate search.
 
 ```sh

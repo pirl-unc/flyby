@@ -17,6 +17,7 @@ from .cn import write_cn_segments_tsv
 from .common import BUILDS, dump_yaml, open_text, write_document
 from .models import TumorProfile
 from .pipeline import Settings, as_screen, load_screen_yaml, run
+from .report import hla_expression
 from .sv import write_sv_annotations_tsv
 from .version import __version__
 
@@ -162,6 +163,7 @@ def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
         if not rna:
             raise ValueError("Provide gene TPM or RNA allele evidence")
         result = rna.to_dict()
+        result["hla_expression"] = hla_expression(p)
         result["warnings"] = list(p.warnings)
         if stats := p.qc.get("read_qc", {}).get("rna"):
             result["read_qc"] = stats
@@ -204,6 +206,7 @@ def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
         "patient_id": p.patient_id,
         "assessment": p.qc["sample_assessment"],
         "purity": p.purity.estimate,
+        "rna_lineage": p.rna_context.lineage.get("leading_panel") if p.rna_context else None,
         "rna_content": p.rna_context.rna_purity_estimate if p.rna_context else None,
         "rna_content_range": p.rna_context.purity_range if p.rna_context else None,
         "rna_method": p.rna_context.source if p.rna_context else None,

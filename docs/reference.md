@@ -16,7 +16,7 @@ Start with [input formats](io.md). All flags follow the command name. Files are 
 | `flyby cells` | Cell counts, optional reference and barcode evidence | Directory with cell tables and report |
 | `flyby qc` | Reads or other specimen evidence | QC JSON |
 
-Commands print a summary or the requested document when no file is given. Use `--quiet` to suppress stdout. `flyby COMMAND --help` lists flags and numerical defaults. The original `--output-dir`, `--output-tsv` and `--output-json` aliases work for their corresponding output types.
+Commands print a summary or the requested document when no file is given. Use `--quiet` to suppress stdout. `flyby COMMAND --help` lists flags and numerical defaults. Use `--no-scan-depth` to skip automatic BAM depth extraction and `--no-fit-mutations` to skip cluster fitting in a full run. The qc, rna and hla commands skip untargeted coverage scans unless explicitly requested with `--scan-depth` or needed for germline evidence. The original `--output-dir`, `--output-tsv` and `--output-json` aliases work for their corresponding output types.
 
 ```sh
 flyby screen --expression-tpm examples/expression.tsv -o screen.yaml

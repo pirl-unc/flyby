@@ -254,3 +254,16 @@ def test_class_ii_panel_and_incomplete_sv_fields(tmp_path):
     assert event.support_reads == 4 and event.vaf == 0.2
     events = [replace(event, pos1=i * 100 + 1, pos2=i * 100 + 30, sv_id=str(i)) for i in range(5)]
     assert all(a.event_class == "clustered_breakpoints" for a in flyby.annotate_svs(events))
+
+
+def test_reusable_screen_reassesses_tumor_identity(tmp_path):
+    path = tmp_path / "screen.yaml"
+    assert main(["screen", "--expression-tpm", "examples/expression.tsv", "-o", str(path)]) == 0
+    profile = run(screen_result=flyby.load_screen_yaml(path), somatic_vcf="examples/somatic.vcf", backend="numpy")
+    assert profile.qc["sample_assessment"] == "possible_tumor_signal"
+    assert not any("Tumor identity unresolved" in w for w in profile.warnings)
+
+
+def test_fit_disabled_does_not_imply_exclusion():
+    p = run(variants=[Variant("1", 2, "T", "C", 40, 12)], purity=0.6, fit_mutations=False)
+    assert next(flyby.mutation_table(p))["fit_status"] == "fit_disabled"

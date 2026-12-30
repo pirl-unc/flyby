@@ -8,6 +8,8 @@ from .common import MAX_NORMAL_VAF
 from .models import CopyNumberResult, Purity, RnaContextResult, SvEvent
 from .variants import Variant
 
+UNRESOLVED_SAMPLE = "Tumor identity unresolved. Normal tissue, low purity and a copy-neutral tumor can look similar."
+
 
 def sample_qc(
     variants: Sequence[Variant],
@@ -101,9 +103,7 @@ def sample_qc(
     else:
         status = "insufficient_evidence"
     if status in ("insufficient_evidence", "no_clear_tumor_signal", "unconfirmed_somatic_calls"):
-        warnings.append(
-            "Tumor identity unresolved. Normal tissue, low purity and a copy-neutral tumor can look similar."
-        )
+        warnings.append(UNRESOLVED_SAMPLE)
     return {
         "sample_assessment": status,
         "signals": signals,

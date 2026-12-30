@@ -81,10 +81,10 @@ print(refined.cn.inferred_sex)
 
 Pass the original bins again for a joint refit. Without bins the previous segments stay fixed. Keep evidence from different specimens separate. Individual entry points include `profile_cn`, `contextualize_rna`, `profile_hla`, `annotate_svs`, `estimate_purity`, `fit_clonality`, `profile_cells` and `read_qc`. The CLI has `screen`, `cn`, `rna`, `sv`, `clone`, `hla`, `cells` and `qc` subcommands. `integrate` runs the same analysis as `run`.
 
-- [Input formats and output tables](docs/io.md)
-- [Command and Python reference](docs/reference.md)
-- [Public benchmarks and known errors](docs/benchmarks.md)
-- [Methods, limitations and validation](docs/technical-report.md)
-- [Development and release checks](RELEASING.md)
+- [Input formats and output tables](https://github.com/pirl-unc/flyby/blob/main/docs/io.md)
+- [Command and Python reference](https://github.com/pirl-unc/flyby/blob/main/docs/reference.md)
+- [Public benchmarks and known errors](https://github.com/pirl-unc/flyby/blob/main/docs/benchmarks.md)
+- [Methods, limitations and validation](https://github.com/pirl-unc/flyby/blob/main/docs/technical-report.md)
+- [Development and release checks](https://github.com/pirl-unc/flyby/blob/main/RELEASING.md)
 
 Flyby was originally named Ponder. Use `flyby` for the distribution, import and executable. The GitHub project currently lives at [pirl-unc/flyby](https://github.com/pirl-unc/flyby).

@@ -67,6 +67,9 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
     p.add_argument("--gene-bed", help="BED4 spans to add or override gene coordinates.")
     p.add_argument("--screen-yaml", help="Reuse evidence from a previous screen.")
     dna = p.add_argument_group("DNA and somatic variants")
+    dna.add_argument("--scan-depth", action=argparse.BooleanOptionalAction, help="Compute coverage from alignments.")
+    if command == "run":
+        dna.add_argument("--fit-mutations", action=argparse.BooleanOptionalAction, help="Fit mutation clusters.")
     dna.add_argument("--depth-bins", "--cn-bins", help="Paired depth and BAF JSON.")
     for name in (
         "tumor-bam",
@@ -114,6 +117,7 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         if field.name in {
             "include_class_ii",
             "fit_mutations",
+            "scan_depth",
             "assay",
             "preservation",
             "backend",
@@ -246,6 +250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(out).parent.mkdir(parents=True, exist_ok=True)
         if cmd in {"cn", "clone", "sv", "qc"}:
             options.setdefault("infer_hla", False)
+        if cmd in {"qc", "rna", "hla"}:
+            options.setdefault("scan_depth", bool(options.get("targets") or options.get("germline_vcf")))
         if cmd not in {"run", "integrate", "clone"}:
             options["fit_mutations"] = False
         profile = run(**options)

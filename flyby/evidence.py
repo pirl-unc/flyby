@@ -217,7 +217,8 @@ def mutation_table(profile: TumorProfile):
             cn_minor=minor,
             cellular_prevalence_std=fit.cellular_prevalence_std if fit else None,
             normal_cn=normal,
-            fit_status=reason or ("fitted" if fit else "outside_fit_budget"),
+            fit_status=reason
+            or ("fitted" if fit else "outside_fit_budget" if settings.get("fit_mutations", True) else "fit_disabled"),
             cluster_id=fit.cluster_id if fit else None,
             ccf=fit.cellular_prevalence if fit else None,
             cluster_probability=fit.cluster_assignment_prob if fit else None,

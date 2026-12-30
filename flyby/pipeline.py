@@ -29,6 +29,7 @@ from .models import (
     SvEvent,
     TumorProfile,
 )
+from .quality import UNRESOLVED_SAMPLE
 from .reads import (
     candidate_cell_snvs,
     depth_from_bams,
@@ -252,6 +253,7 @@ class Settings:
     deduplicate_umis: bool = True
     window_genes: int = 30
     bin_size: int = 1000000
+    scan_depth: bool = True
     fit_mutations: bool = True
     infer_hla: bool = True
     include_class_ii: bool = False
@@ -654,7 +656,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         raise ValueError("Provide SV events or an SV VCF")
     if src.targets and (not src.tumor_bam or src.depth_bins is not None):
         raise ValueError("BED targets require tumor alignments without precomputed bins")
-    warnings = list(src.screen_result.warnings) if src.screen_result else []
+    # Reassess tumor identity with the new evidence, retaining measurement warnings.
+    warnings = [w for w in src.screen_result.warnings if w != UNRESOLVED_SAMPLE] if src.screen_result else []
     metadata = _metadata(src, cfg)
     paths = {
         name: path
@@ -685,7 +688,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         warnings.append("Capture coverage is uneven. Treat CN and purity as provisional.")
     bins = load_depth_bins_json(src.depth_bins) if isinstance(src.depth_bins, (str, Path)) else src.depth_bins
     relative = []
-    if bins is None and src.tumor_bam:
+    if bins is None and src.tumor_bam and cfg.scan_depth:
         if cfg.assay != "wgs" and not src.targets:
             warnings.append("Capture CN requires paired depth bins or matched BAMs plus capture BED.")
         elif src.normal_bam:

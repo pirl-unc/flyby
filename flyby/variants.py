@@ -15,6 +15,13 @@ from .models import Variant as Variant
 
 TRUNCATING = frozenset(
     {
+        "transcript_ablation",
+        "frameshift_deletion",
+        "frameshift_insertion",
+        "exon_loss_variant",
+        "feature_truncation",
+        "initiator_codon_variant",
+        "stop_lost",
         "frameshift_variant",
         "stop_gained",
         "splice_acceptor_variant",

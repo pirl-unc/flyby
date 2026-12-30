@@ -236,6 +236,7 @@ class Inputs:
     tumor_cluster: str | None = None
     reference_cluster: str | None = None
     reads: str | Path | None = None
+    adapter_sequences: Sequence[str] = ()
     contaminant_fasta: str | Path | None = None
     nonhuman_contigs: Mapping[str, str] | None = None
 
@@ -253,6 +254,7 @@ class Settings:
     bin_size: int = 1000000
     fit_mutations: bool = True
     infer_hla: bool = True
+    include_class_ii: bool = False
     purity: float | None = None
     max_clonality_variants: int | None = None
     backend: str = "auto"
@@ -666,12 +668,17 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             path,
             nonhuman_contigs=src.nonhuman_contigs,
             contaminant_fasta=src.contaminant_fasta,
+            adapter_sequences=src.adapter_sequences,
             limit=cfg.read_limit,
             reference_filename=src.reference_filename,
         )
         for name, path in {**paths, "reads": src.reads, "cells": src.cell_bam}.items()
         if path
     }
+    for label, stats in read_stats.items():
+        absent = set(src.nonhuman_contigs or {}) - set(stats["index_totals"].get("nonhuman_contigs", {}))
+        if absent:
+            warnings.append(f"{label} lacks indexed decoy counts for {', '.join(sorted(absent))}.")
     if read_stats and not (src.nonhuman_contigs or src.contaminant_fasta):
         warnings.append("Nonhuman sequence not assessed. Provide labelled decoys or a contaminant FASTA.")
     if cfg.assay != "wgs":
@@ -713,10 +720,15 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
                 warnings.append(
                     f"Opposite homozygotes in {key} and normal. Verify specimen identity before interpretation."
                 )
+    if src.rna_sample and not src.rna_vcf:
+        raise ValueError("RNA sample selector requires an RNA VCF")
+    if src.cell_targets and not src.cell_reference:
+        raise ValueError("Cell targets require a cell reference")
     if src.cell_reference and not src.cell_bam:
         raise ValueError("Cell reference requires a cell BAM")
     rna = src.rna_context or (src.screen_result.rna_context if src.screen_result else None)
     if src.expression_tpm is not None:
+        prior_rna = rna
         rna = contextualize_rna(
             src.expression_tpm,
             min_genes=cfg.rna_min_genes,
@@ -725,6 +737,11 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             genome_build=src.genome_build,
             backend=cfg.backend,
         )
+        if prior_rna:
+            rna = replace(rna, hla_rna_counts={**prior_rna.hla_rna_counts, **rna.hla_rna_counts})
+            warnings.extend(prior_rna.warnings)
+            if src.rna_context:
+                warnings.append("Recomputed RNA context from supplied expression. Retained prior HLA measurements.")
     if rna:
         warnings.extend(rna.warnings)
     events, mutations, bias = _somatic_calls(src, cfg, paths, warnings)
@@ -765,6 +782,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             src.allele_sequences,
             fasta=src.hla_fasta,
             min_reads=cfg.hla_min_reads,
+            include_class_ii=cfg.include_class_ii,
             genome_build=src.genome_build,
             backend=cfg.backend,
             gene_intervals=loci,

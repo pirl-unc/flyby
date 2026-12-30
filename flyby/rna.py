@@ -203,7 +203,15 @@ def contextualize_rna(
     if any(tpm.values()) and immune_score is not None and stromal_score is not None:
         is_cell_line = bool(immune_score < cell_line_cutoff and stromal_score < cell_line_cutoff)
 
-    purity_conf = "medium" if purity_est is not None else "low"
+    purity_conf = "low"
+    if purity_est is not None and not details.get("warnings"):
+        bounds = details.get("purity_range")
+        if not bounds:
+            purity_conf = "medium"
+        elif bounds[1] - bounds[0] <= 0.15:
+            purity_conf = "high"
+        elif bounds[1] - bounds[0] <= 0.35:
+            purity_conf = "medium"
     hla_rna_counts: dict[str, int] = {}
     if rna_bam is not None and allele_sequences:
         hla_rna_counts, _ = count_allele_reads_from_bam(

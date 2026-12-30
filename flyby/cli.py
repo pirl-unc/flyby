@@ -88,6 +88,7 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         rna.add_argument("--" + name)
     for name in ("hla-dna-counts", "normal-hla-dna-counts", "hla-rna-counts"):
         rna.add_argument("--" + name, help="JSON file mapping typed alleles to counts.")
+    rna.add_argument("--include-class-ii", action="store_true", help="Include classical HLA-II in candidate searches.")
     rna.add_argument("--infer-hla", action=argparse.BooleanOptionalAction)
     if command in ("run", "cells", "qc"):
         cells = p.add_argument_group("Single-cell evidence")
@@ -106,10 +107,19 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         cells.add_argument("--deduplicate-umis", action=argparse.BooleanOptionalAction)
         p.add_argument("--reads", help="FASTQ, FASTA or alignments for quality checks.")
         p.add_argument("--contaminant-fasta")
+        p.add_argument("--adapter-sequence", dest="adapter_sequences", action="append")
         p.add_argument("--nonhuman-contig", dest="nonhuman_contigs", action="append", metavar="CONTIG=NAME")
     parameters = p.add_argument_group("Analysis settings")
     for field in fields(Settings):
-        if field.name in {"fit_mutations", "assay", "preservation", "backend", "infer_hla", "deduplicate_umis"}:
+        if field.name in {
+            "include_class_ii",
+            "fit_mutations",
+            "assay",
+            "preservation",
+            "backend",
+            "infer_hla",
+            "deduplicate_umis",
+        }:
             continue
         flags = ["--" + field.name.replace("_", "-")]
         if field.name == "max_clonality_variants":
@@ -218,6 +228,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             options["screen_result"] = screen
             options.setdefault("genome_build", screen.genome_build)
         if "nonhuman_contigs" in options:
+            if any("=" not in v or not all(v.split("=", 1)) for v in options["nonhuman_contigs"]):
+                raise ValueError("Expected --nonhuman-contig CONTIG=NAME")
             options["nonhuman_contigs"] = dict(v.split("=", 1) for v in options["nonhuman_contigs"])
         for key in ("hla_dna_counts", "normal_hla_dna_counts", "hla_rna_counts"):
             if key in options:

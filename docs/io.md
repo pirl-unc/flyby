@@ -55,7 +55,7 @@ Use the exact CB tag values from the alignment, including barcode suffixes. Expl
 | `mhc_allele_status.json` | Vaxrank bundle with conservative status translation |
 | `cells.tsv`, `cell_*.tsv` | Cluster assignments, expression, markers, relative shifts, allele balance, variant comparisons and recruitment |
 
-Optional tables appear when they have rows. Empty numeric fields indicate unavailable estimates. Read `fit_status` before interpreting CCF. In `cell_membership.tsv`, round zero marks seed cells and a blank round means the cell was never recruited. Missing coverage is not a negative observation.
+Every run includes the immune panel and MHC JSON, even when all entries are unassessed. Other observation tables require rows. Empty numeric fields indicate unavailable estimates. Read `fit_status` before interpreting CCF. In `cell_membership.tsv`, round zero marks seed cells and a blank round means the cell was never recruited. Missing coverage is not a negative observation.
 
 ## Table columns
 

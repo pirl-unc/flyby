@@ -32,6 +32,7 @@ def read_qc(
     *,
     nonhuman_contigs: Mapping[str, str] | None = None,
     contaminant_fasta: str | Path | None = None,
+    adapter_sequences: Sequence[str] = (),
     limit: int = 50000,
     reference_filename: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -39,6 +40,10 @@ def read_qc(
     pysam = pysam_module()
     counts: Counter[str] = Counter()
     matches: Counter[str] = Counter()
+    adapters = {"AGATCGGAAGAG", "CTGTCTCTTATA", *(x.upper() for x in adapter_sequences)}
+    if any(not seq or set(seq) - set("ACGT") for seq in adapters):
+        raise ValueError("Adapter sequences must contain only A, C, G and T")
+    adapters.update([x.translate(str.maketrans("ACGT", "TGCA"))[::-1] for x in adapters])
     markers: dict[int, str] = {}
     if contaminant_fasta:
         with pysam.FastxFile(str(contaminant_fasta)) as refs:
@@ -47,6 +52,9 @@ def read_qc(
                     label = markers.setdefault(code, ref.name)
                     if label != ref.name:
                         markers[code] = ""
+
+    if contaminant_fasta and not any(markers.values()):
+        raise ValueError("Contaminant FASTA has no usable unique 31-mers")
 
     def identify(seq: str) -> str:
         hits = Counter(markers[k] for k in set(encode_kmers_2bit(seq, 31)) if markers.get(k))
@@ -60,7 +68,7 @@ def read_qc(
         .removesuffix(".gz")
         .removesuffix(".bgz")
         .removesuffix(".bgzf")
-        .endswith((".fq", ".fastq", ".fa", ".fasta"))
+        .endswith((".fq", ".fastq", ".fa", ".fasta", ".fna", ".fas"))
     )
     decoys = nonhuman_contigs or {}
     index_counts = {}
@@ -81,11 +89,10 @@ def read_qc(
             seq = read.sequence if fastq else read.query_sequence
             quals = read.get_quality_array() if fastq else read.query_qualities
             if seq:
+                seq = seq.upper()
                 counts["bases"] += len(seq)
                 counts["unknown_bases"] += seq.count("N")
-                if seq.startswith(("AGATCGGAAGAG", "CTGTCTCTTATA")) or any(
-                    adapter in seq[-60:] for adapter in ("AGATCGGAAGAG", "CTGTCTCTTATA")
-                ):
+                if any(a in seq[:60] or a in seq[-60:] for a in adapters):
                     counts["adapter_reads"] += 1
             if quals is not None:
                 counts["quality_bases"] += len(quals)
@@ -246,7 +253,7 @@ def _observed_allele(pr: Any, v: Variant) -> str | None:
     if q is None or not read.query_sequence:
         return None
     if v.is_snv:
-        return read.query_sequence[q] if pr.indel == 0 else None
+        return read.query_sequence[q] if pr.indel == 0 else "other"
     end = v.pos - 1 + len(v.ref)
     if read.reference_end < end:
         return None
@@ -277,6 +284,8 @@ def pileup_counts(
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """Count complete alleles in sorted windows, sharing seeks across nearby sites."""
     counts: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
+    if by_cell and bias is not None:
+        raise ValueError("Read bias is available only for bulk observations")
     if not variants:
         return {}
     with alignment(path, reference_filename) as bam:
@@ -308,16 +317,16 @@ def pileup_counts(
                             continue
                         cell = r.get_tag("CB") if by_cell else "bulk"
                         observed = _observed_allele(pr, v)
-                        if observed not in (v.ref, v.alt):
+                        if observed is None:
                             continue
                         if by_cell and deduplicate_umis and r.has_tag("UB"):
                             key = (cell, r.get_tag("UB"))
                             if key in seen:
                                 continue
                             seen.add(key)
-                        allele = "alt" if observed == v.alt else "ref"
+                        allele = "alt" if observed == v.alt else "ref" if observed == v.ref else "other"
                         sites[cell][allele] += 1
-                        if bias is not None:
+                        if bias is not None and allele != "other":
                             evidence[allele + ("_reverse" if r.is_reverse else "_forward")] += 1
                             evidence[allele + "_near_end"] += (
                                 min(q - r.query_alignment_start, r.query_alignment_end - 1 - q) < 5
@@ -381,9 +390,11 @@ def supplement_counts(
         if normal
         else {}
     )
-    r = {v.mutation_id: (v.depth, v.alt_count) for v in rna_calls}
-    if rna and variants:
-        r.update(pileup_counts(rna, variants, reference_filename=reference_filename).get("bulk", {}))
+    r = {v.mutation_id: (v.depth, v.alt_count) for v in rna_calls if v.alt_count is not None}
+    r.update({v.mutation_id: (v.rna_depth, v.rna_alt) for v in variants if v.rna_alt is not None})
+    if rna:
+        unmeasured = [v for v in variants if v.mutation_id not in r]
+        r.update(pileup_counts(rna, unmeasured, reference_filename=reference_filename).get("bulk", {}))
     out = []
     for v in variants:
         d, a = t.get(v.mutation_id, (v.depth, v.alt_count)) if v.alt_count is None else (v.depth, v.alt_count)
@@ -509,11 +520,17 @@ def germline_evidence(
     batches: list[list[Variant]] = []
     current: list[Variant] = []
     seen = 0
+    header = False
     with open_text(path) as f:
         for line in f:
+            if line.startswith("#CHROM"):
+                header = True
             if line.startswith("#") or not line.strip():
                 continue
+            if not header:
+                raise ValueError(f"Missing #CHROM header in {path}")
             c, pos, _, ref, alt, _, filt, _ = line.split("\t", 7)
+            ref, alt = ref.upper(), alt.upper()
             if filt not in ("PASS", ".") or len(ref) != 1 or len(alt) != 1:
                 continue
             if ref not in "ACGT" or alt not in "ACGT" or ref == alt or canonical_chrom(c) not in AUTOSOMES | {"chrX"}:
@@ -528,6 +545,8 @@ def germline_evidence(
                 elif index < len(batches):
                     batches[index] = current
                 current = []
+    if not header:
+        raise ValueError(f"Missing #CHROM header in {path}")
     sites = list(itertools.chain.from_iterable(batches))
     sites = (sites + current)[:max_sites]
     sites.sort(key=lambda v: (v.chrom, v.pos))

@@ -282,7 +282,10 @@ def test_germline_x_baf_swap_and_gc(tmp_path):
     bins = depth_from_bams(tumor, normal, reference_filename=ref)
     assert bins[0].gc_fraction == 0.5
     sites = tmp_path / "x.vcf"
-    sites.write_text("".join(f"X\t{i}\t.\tA\tT\t.\tPASS\t.\n" for i in range(1, 7)))
+    sites.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        + "".join(f"X\t{i}\t.\tA\tT\t.\tPASS\t.\n" for i in range(1, 7))
+    )
     measured, stats = germline_evidence(bins, sites, normal, tumor)
     assert measured[0].minor_baf == 0 and stats["tumor"]["opposite"] == 3
     p = run(tumor_bam=tumor, normal_bam=normal, depth_bins=bins, germline_vcf=sites, purity=0.6, infer_hla=False)

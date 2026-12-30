@@ -713,7 +713,7 @@ def profile_cn(
             raw_segments.append((cc, sub[0][0].start, sub[-1][0].end, seg_lr, seg_baf, len(sub), par_flag))
 
     # Fit purity & ploidy strictly on autosomal segments (avoid sex-chrom ploidy distortion).
-    fit_segs = [s for s in raw_segments if s[0] in AUTOSOMES] or raw_segments
+    fit_segs = [s for s in raw_segments if s[0] in AUTOSOMES]
     seg_lrs = [s[3] for s in fit_segs]
     seg_bafs = [s[4] for s in fit_segs]
     raw_weights = [float(s[5] if assay != "wgs" else max(1, s[2] - s[1])) for s in fit_segs]

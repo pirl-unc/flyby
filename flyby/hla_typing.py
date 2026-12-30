@@ -22,11 +22,15 @@ from .hla import (
 )
 from .loci import GeneIntervals
 
+CLASS_I = {"HLA-A", "HLA-B", "HLA-C"}
+CLASS_II = {"HLA-DRB1", "HLA-DQA1", "HLA-DQB1", "HLA-DPA1", "HLA-DPB1"}
 
-def load_hla_panel(path: str | Path, alleles: Sequence[str] = ()) -> dict[str, str]:
+
+def load_hla_panel(path: str | Path, alleles: Sequence[str] = (), *, include_class_ii: bool = False) -> dict[str, str]:
     """Accept IPD-IMGT/HLA or allele-labelled FASTA. Prefer the longest two-field representative."""
     selected = {normalize_allele(x)[0] for x in alleles}
-    prefixes = tuple(a.removeprefix("HLA-").rstrip("NLSCAQ") for a in selected) or ("A*", "B*", "C*")
+    genes = CLASS_I | CLASS_II if include_class_ii else CLASS_I
+    prefixes = tuple(a.removeprefix("HLA-").rstrip("NLSCAQ") for a in selected) or tuple(g[4:] + "*" for g in genes)
     refs: dict[str, str] = {}
     key = None
     with open_text(path) as f:
@@ -37,6 +41,8 @@ def load_hla_panel(path: str | Path, alleles: Sequence[str] = ()) -> dict[str, s
                     refs[key] = seq
                 chunks = []
                 fields = line[1:].split()
+                if not fields or (fields[0].startswith("HLA:") and len(fields) < 2):
+                    raise ValueError("Missing allele in FASTA header")
                 ipd = fields[0].startswith("HLA:")
                 candidate = fields[1] if ipd else fields[0]
                 if ipd and not candidate.startswith(prefixes):
@@ -47,7 +53,7 @@ def load_hla_panel(path: str | Path, alleles: Sequence[str] = ()) -> dict[str, s
                 except ValueError:
                     key = None
                     continue
-                keep = canonical in selected if selected else gene in {"HLA-A", "HLA-B", "HLA-C"}
+                keep = canonical in selected if selected else gene in genes
                 key = canonical if keep else None
             elif key:
                 chunks.append(line.strip().upper())
@@ -209,6 +215,7 @@ def hla_from_alignments(
     gene_intervals: GeneIntervals | None = None,
     reference_filename: str | Path | None = None,
     min_reads: int = 3,
+    include_class_ii: bool = False,
 ) -> tuple[dict[str, dict[str, int]], dict[str, str], list[str], str]:
     """Collect per-locus counts, using genomic and spliced references by assay."""
     validate_build(genome_build)
@@ -221,7 +228,9 @@ def hla_from_alignments(
             path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename
         )
 
-    genes = {normalize_allele(a)[1] for a in (requested or given)} or {"HLA-A", "HLA-B", "HLA-C"}
+    genes = {normalize_allele(a)[1] for a in (requested or given)} or (
+        CLASS_I | CLASS_II if include_class_ii else CLASS_I
+    )
     active = {
         name: path for name, path in paths.items() if any(next(iter(reads(path, g)), None) for g in sorted(genes))
     }
@@ -238,7 +247,9 @@ def hla_from_alignments(
         genomic = label in {"normal", "tumor"}
         if genomic not in panels:
             try:
-                panels[genomic] = given or load_hla_panel(fasta or fetch_imgt_hla_fasta(genomic=genomic), alleles)
+                panels[genomic] = given or load_hla_panel(
+                    fasta or fetch_imgt_hla_fasta(genomic=genomic), alleles, include_class_ii=include_class_ii
+                )
             except OSError as exc:
                 warnings.append(f"HLA reference unavailable ({exc}). Provide --hla-fasta for offline typing.")
                 continue

@@ -39,6 +39,9 @@ def _sv_counts(fields: Mapping[str, str]) -> tuple[int | None, float | None]:
     pairs = []
     for name in ("PR", "SR", "AD"):
         values = fields.get(name, "").split(",")
+        if name == "AD" and not pairs and len(values) > 2 and all(x.isdigit() for x in values):
+            total = sum(map(int, values))
+            return (int(values[1]), int(values[1]) / total) if total else (None, None)
         if len(values) == 2 and all(x.isdigit() for x in values):
             if name == "AD" and pairs:
                 break
@@ -64,6 +67,7 @@ def parse_sv_vcf(
     """Parse somatic structural variants from Severus, Manta, Delly, Sniffles2, or minisv VCFs."""
     path = Path(vcf_path)
     normal_col = None
+    hdr: list[str] = []
     tumor_col = 0
     events: list[SvEvent] = []
 
@@ -93,11 +97,11 @@ def parse_sv_vcf(
                 elif tumor_sample or normal_sample:
                     raise ValueError("No samples in SV VCF")
                 continue
-            if line.startswith("#"):
+            if line.startswith("#") or not line.strip():
                 continue
             cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 8:
-                continue
+            if not hdr or len(cols) < 8 or len(cols) != len(hdr):
+                raise ValueError(f"Expected SV VCF records matching the #CHROM header in {path}")
             chrom1_raw, pos1_s, sv_id, _ref, alt, _qual, filt, info_s = cols[:8]
             if pass_only and filt not in ("PASS", "."):
                 continue
@@ -165,6 +169,8 @@ def parse_sv_vcf(
                     normal_vaf = float(control["VAF"].split(",")[0])
             if vaf is not None and not 0 <= vaf <= 1:
                 raise ValueError(f"Invalid SV VAF for {sv_id}")
+            if normal_vaf is not None and not 0 <= normal_vaf <= 1:
+                raise ValueError(f"Invalid normal SV VAF for {sv_id}")
             if support < min_support:
                 continue
             events.append(
@@ -183,6 +189,8 @@ def parse_sv_vcf(
                     normal_vaf=normal_vaf,
                 )
             )
+    if not hdr:
+        raise ValueError(f"Missing #CHROM header in {path}")
     return tuple(events)
 
 
@@ -219,33 +227,41 @@ def annotate_svs(
     if purity is not None and not 0 < purity <= 1:
         raise ValueError("Expected purity in (0, 1]")
 
-    # Group events per chromosome to identify high-density complex clusters.
+    segments = cn_result.segments if cn_result else ()
     by_chrom: dict[str, list[int]] = defaultdict(list)
     for idx, ev in enumerate(events):
-        by_chrom[canonical_chrom(ev.chrom1)].append(idx)
+        if (ev.normal_vaf or 0) < MAX_NORMAL_VAF:
+            by_chrom[canonical_chrom(ev.chrom1)].append(idx)
 
     cluster_labels: dict[int, tuple[str, str]] = {}
-    cluster_num = 0
     for chrom, indices in by_chrom.items():
-        sorted_idx = sorted(indices, key=lambda i: events[i].pos1)
-        run: list[int] = []
-        for i in sorted_idx:
-            if not run or events[i].pos1 - events[run[-1]].pos1 <= cluster_window_bp:
-                run.append(i)
-            else:
-                if len(run) >= 4:
-                    cluster_num += 1
-                    cid = f"CL_{chrom}_{cluster_num}"
-                    for r_i in run:
-                        cluster_labels[r_i] = (cid, "chromothripsis_candidate")
-                run = [i]
-        if len(run) >= 4:
-            cluster_num += 1
-            cid = f"CL_{chrom}_{cluster_num}"
-            for r_i in run:
-                cluster_labels[r_i] = (cid, "chromothripsis_candidate")
+        groups: list[list[int]] = []
+        for i in sorted(indices, key=lambda i: events[i].pos1):
+            if not groups or events[i].pos1 - events[groups[-1][0]].pos1 > cluster_window_bp:
+                groups.append([])
+            groups[-1].append(i)
+        for number, group in enumerate(groups, 1):
+            if len(group) < 4:
+                continue
+            members = [events[i] for i in group]
+            ends = [
+                pos
+                for e in members
+                for c, pos in ((e.chrom1, e.pos1), (e.chrom2, e.pos2))
+                if canonical_chrom(c) == chrom
+            ]
+            lo, hi = min(ends), max(ends)
+            states = {
+                seg.cn_total
+                for seg in segments
+                if canonical_chrom(seg.chrom) == chrom and seg.start < hi and seg.end >= lo
+            }
+            # Clustered simple deletions alone do not suggest shattering.
+            mixed = len({e.svtype for e in members}) > 1 or any(e.svtype == "INV" for e in members)
+            label = "chromothripsis_candidate" if mixed and len(states) > 1 else "clustered_breakpoints"
+            for i in group:
+                cluster_labels[i] = (f"CL_{chrom}_{number}", label)
 
-    segments = cn_result.segments if cn_result else ()
     if purity is None:
         purity = cn_result.purity if cn_result and cn_result.purity_identifiable else None
     annotated: list[AnnotatedSv] = []

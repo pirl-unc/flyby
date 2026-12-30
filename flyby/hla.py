@@ -459,8 +459,18 @@ def profile_hla(
             for mid, effects in somatic_by_gene.get(gene, {}).items()
             if mid not in normal_supported
             and (
-                not effects
-                or not effects <= {"synonymous_variant", "synonymous", "silent", "intron_variant", "intergenic_variant"}
+                effects
+                & (
+                    TRUNCATING
+                    | {
+                        "missense_variant",
+                        "missense_mutation",
+                        "inframe_insertion",
+                        "inframe_deletion",
+                        "protein_altering_variant",
+                        "coding_sequence_variant",
+                    }
+                )
             )
         )
         g_svs = tuple(f"{s.event.svtype}:{s.event.sv_id}" for s in svs_by_gene.get(gene, ()))

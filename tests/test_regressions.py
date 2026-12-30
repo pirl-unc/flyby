@@ -227,3 +227,30 @@ def test_rna_stromal_and_provenance(tmp_path, monkeypatch):
     pytest.importorskip("trufflepig.common")
     result = flyby.contextualize_rna({f"UNMATCHED{i}": 1 for i in range(220)})
     assert result.source != "trufflepig" and result.warnings
+
+
+def test_new_rna_preserves_allele_evidence_and_weak_priors(monkeypatch):
+    from flyby import rna
+
+    monkeypatch.setattr(rna, "decompose_rna", lambda *args: dict(estimate=0.5, purity_range=(0.1, 0.9), warnings=()))
+    original = flyby.RnaContextResult(hla_rna_counts={"A*01:01": 20, "A*02:01": 30})
+    p = run(expression_tpm={"B2M": 2}, rna_context=original, rna_min_genes=1)
+    assert p.rna_context.rna_purity_confidence == "low"
+    assert sum(a.rna_reads for a in p.hla_immune.alleles) == 50
+    assert p.rna_context.gene_tpm["B2M"] == 2
+
+
+def test_class_ii_panel_and_incomplete_sv_fields(tmp_path):
+    panel = tmp_path / "panel.fa"
+    panel.write_text(">A*01:01\nAAGCT\n>DRB1*01:01\nCATAC\n")
+    assert len(flyby.load_hla_panel(panel)) == 1
+    assert "HLA-DRB1*01:01" in flyby.load_hla_panel(panel, include_class_ii=True)
+    path = tmp_path / "bad.vcf"
+    path.write_text("1\t1\tS\tN\t<DEL>\t.\tPASS\tEND=20\n")
+    with pytest.raises(ValueError, match="#CHROM"):
+        flyby.parse_sv_vcf(path)
+    path.write_text(HEADER + "T\n1\t1\tS\tN\t<DEL>\t.\tPASS\tEND=20\tAD\t10,4,6\n")
+    (event,) = flyby.parse_sv_vcf(path)
+    assert event.support_reads == 4 and event.vaf == 0.2
+    events = [replace(event, pos1=i * 100 + 1, pos2=i * 100 + 30, sv_id=str(i)) for i in range(5)]
+    assert all(a.event_class == "clustered_breakpoints" for a in flyby.annotate_svs(events))

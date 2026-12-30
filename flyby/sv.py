@@ -8,7 +8,6 @@ BFB candidates), and focal immune-escape or HLA-locus structural disruption.
 
 from __future__ import annotations
 
-import gzip
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -16,7 +15,9 @@ from pathlib import Path
 
 import mhcgnomes
 
-from .cn import canonical_chrom, lookup_segment, resolve_tumor_sample_column
+from .cn import canonical_chrom, lookup_segment, normal_cn_for_interval, resolve_tumor_sample_column
+from .common import MAX_NORMAL_VAF, open_text, parse_info_map
+from .loci import gene_loci
 from .models import AnnotatedSv, CopyNumberResult, SvEvent
 
 
@@ -28,79 +29,31 @@ def is_mhc_gene_symbol(symbol: str) -> bool:
 
 _BND_MATE_RE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
 
-# Canonical GRCh38 coordinates for MHC, APM, IFN-gamma, and tumor-intrinsic immune-exclusion loci.
-GRCH38_IMMUNE_LOCI: dict[str, tuple[str, int, int]] = {
-    "HLA-A": ("chr6", 29_941_260, 29_945_884),
-    "HLA-B": ("chr6", 31_353_872, 31_357_187),
-    "HLA-C": ("chr6", 31_268_749, 31_272_130),
-    "HLA-DPA1": ("chr6", 33_064_569, 33_080_775),
-    "HLA-DPB1": ("chr6", 33_075_990, 33_089_696),
-    "HLA-DQA1": ("chr6", 32_637_406, 32_654_846),
-    "HLA-DQB1": ("chr6", 32_659_467, 32_666_657),
-    "HLA-DRA": ("chr6", 32_439_878, 32_445_046),
-    "HLA-DRB1": ("chr6", 32_578_769, 32_589_848),
-    "TAP1": ("chr6", 32_845_209, 32_853_976),
-    "TAP2": ("chr6", 32_821_833, 32_838_770),
-    "TAPBP": ("chr6", 33_299_695, 33_314_574),
-    "PSMB8": ("chr6", 32_840_717, 32_844_136),
-    "PSMB9": ("chr6", 32_854_194, 32_859_851),
-    "PSMB10": ("chr16", 66_933_614, 66_936_410),
-    "B2M": ("chr15", 44_711_477, 44_718_877),
-    "NLRC5": ("chr16", 56_989_455, 57_083_531),
-    "CIITA": ("chr16", 10_877_199, 10_924_976),
-    "ERAP1": ("chr5", 96_760_810, 96_808_155),
-    "ERAP2": ("chr5", 96_875_984, 96_919_703),
-    "CALR": ("chr19", 12_938_578, 12_944_489),
-    "JAK1": ("chr1", 64_833_223, 65_067_754),
-    "JAK2": ("chr9", 4_985_033, 5_128_183),
-    "IFNGR1": ("chr6", 137_197_484, 137_219_449),
-    "IFNGR2": ("chr21", 33_403_464, 33_442_670),
-    "STAT1": ("chr2", 190_968_989, 191_014_250),
-    "IRF1": ("chr5", 132_481_609, 132_490_776),
-    "FAS": ("chr10", 88_990_531, 89_017_059),
-    "CASP8": ("chr2", 201_233_443, 201_287_711),
-    "CD58": ("chr1", 116_513_918, 116_570_443),
-    "CD274": ("chr9", 5_450_503, 5_470_567),
-    "PDCD1LG2": ("chr9", 5_510_545, 5_571_254),
-    "PTEN": ("chr10", 87_863_113, 87_971_930),
-    "STK11": ("chr19", 1_205_778, 1_228_431),
-    "KEAP1": ("chr19", 10_486_125, 10_503_556),
-    "CDKN2A": ("chr9", 21_967_751, 21_995_324),
-}
 
-GRCH37_IMMUNE_LOCI: dict[str, tuple[str, int, int]] = {
-    "HLA-A": ("chr6", 29_910_247, 29_913_661),
-    "HLA-B": ("chr6", 31_321_649, 31_324_989),
-    "HLA-C": ("chr6", 31_236_526, 31_239_913),
-    "TAP1": ("chr6", 32_812_986, 32_821_755),
-    "TAP2": ("chr6", 32_789_610, 32_806_547),
-    "TAPBP": ("chr6", 33_267_472, 33_282_351),
-    "B2M": ("chr15", 45_003_675, 45_011_075),
-    "NLRC5": ("chr16", 57_023_368, 57_117_444),
-    "CIITA": ("chr16", 10_971_055, 11_018_840),
-    "JAK1": ("chr1", 65_298_906, 65_533_437),
-    "JAK2": ("chr9", 4_985_033, 5_128_183),
-    "CD274": ("chr9", 5_450_503, 5_470_567),
-    "PDCD1LG2": ("chr9", 5_510_545, 5_571_254),
-    "PTEN": ("chr10", 89_623_195, 89_728_532),
-    "STK11": ("chr19", 1_205_798, 1_228_434),
-    "KEAP1": ("chr19", 10_596_796, 10_614_417),
-    "CDKN2A": ("chr9", 21_967_751, 21_994_490),
-}
-
-
-def parse_info_map(info_str: str) -> dict[str, str]:
-    """Parse a VCF INFO column into a key-value dict."""
-    out: dict[str, str] = {}
-    if not info_str or info_str == ".":
-        return out
-    for token in info_str.split(";"):
-        if "=" in token:
-            k, v = token.split("=", 1)
-            out[k] = v
-        elif token:
-            out[token] = "true"
-    return out
+def _sv_counts(fields: Mapping[str, str]) -> tuple[int | None, float | None]:
+    """Sum pair and split support for Manta, fall back to AD or DR/DV."""
+    if fields.get("AD", "").isdigit() and fields.get("DP", "").isdigit():
+        alt, depth = int(fields["AD"]), int(fields["DP"])
+        if depth > 0 and alt <= depth:
+            return alt, alt / depth
+    pairs = []
+    for name in ("PR", "SR", "AD"):
+        values = fields.get(name, "").split(",")
+        if name == "AD" and not pairs and len(values) > 2 and all(x.isdigit() for x in values):
+            total = sum(map(int, values))
+            return (int(values[1]), int(values[1]) / total) if total else (None, None)
+        if len(values) == 2 and all(x.isdigit() for x in values):
+            if name == "AD" and pairs:
+                break
+            pairs.append((int(values[0]), int(values[1])))
+    if not pairs and all(fields.get(key, "").isdigit() for key in ("DR", "DV")):
+        pairs = [(int(fields["DR"]), int(fields["DV"]))]
+    if pairs:
+        alt = sum(a for _, a in pairs)
+        total = sum(r + a for r, a in pairs)
+        return (alt, alt / total) if total else (None, None)
+    support = next((int(fields[k]) for k in ("DV", "SR", "PR") if fields.get(k, "").isdigit()), None)
+    return support, None
 
 
 def parse_sv_vcf(
@@ -113,11 +66,12 @@ def parse_sv_vcf(
 ) -> tuple[SvEvent, ...]:
     """Parse somatic structural variants from Severus, Manta, Delly, Sniffles2, or minisv VCFs."""
     path = Path(vcf_path)
-    opener = gzip.open if path.suffix == ".gz" else open
+    normal_col = None
+    hdr: list[str] = []
     tumor_col = 0
     events: list[SvEvent] = []
 
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+    with open_text(path) as fh:
         for line in fh:
             if line.startswith("#CHROM"):
                 hdr = line.rstrip("\r\n").split("\t")
@@ -125,12 +79,29 @@ def parse_sv_vcf(
                     tumor_col = resolve_tumor_sample_column(
                         hdr[9:], tumor_sample=tumor_sample, normal_sample=normal_sample
                     )
+                    normal_col = next(
+                        (
+                            i
+                            for i, n in enumerate(hdr[9:])
+                            if i != tumor_col
+                            and (
+                                n == normal_sample
+                                if normal_sample
+                                else any(k in n.lower() for k in ("normal", "blood", "germline"))
+                            )
+                        ),
+                        None,
+                    )
+                    if normal_sample and normal_col is None:
+                        raise ValueError("Tumor and normal samples must differ")
+                elif tumor_sample or normal_sample:
+                    raise ValueError("No samples in SV VCF")
                 continue
-            if line.startswith("#"):
+            if line.startswith("#") or not line.strip():
                 continue
             cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 8:
-                continue
+            if not hdr or len(cols) < 8 or len(cols) != len(hdr):
+                raise ValueError(f"Expected SV VCF records matching the #CHROM header in {path}")
             chrom1_raw, pos1_s, sv_id, _ref, alt, _qual, filt, info_s = cols[:8]
             if pass_only and filt not in ("PASS", "."):
                 continue
@@ -171,6 +142,7 @@ def parse_sv_vcf(
                 except ValueError:
                     vaf = None
 
+            fmap: dict[str, str] = {}
             if len(cols) >= 10:
                 fmt = cols[8].split(":")
                 svals = cols[9 + tumor_col].split(":")
@@ -182,23 +154,23 @@ def parse_sv_vcf(
                         vaf = float(fmap["VAF"].split(",")[0])
                     except ValueError:
                         pass
-                for sup_key in ("DV", "SR", "PR", "AD"):
-                    if sup_key in fmap and fmap[sup_key] not in ("", "."):
-                        parts = fmap[sup_key].split(",")
-                        try:
-                            val = int(parts[-1])
-                            support = max(support, val)
-                        except ValueError:
-                            pass
-                if vaf is None and "DR" in fmap and "DV" in fmap:
-                    try:
-                        dr, dv = int(fmap["DR"]), int(fmap["DV"])
-                        if dr + dv > 0:
-                            vaf = dv / (dr + dv)
-                            support = max(support, dv)
-                    except ValueError:
-                        pass
-
+                measured, frac = _sv_counts(fmap)
+                if measured is not None:
+                    support = measured
+                if vaf is None:
+                    vaf = frac
+            normal_alt = normal_vaf = None
+            if len(cols) >= 10 and {"NAD", "NDP"} <= fmap.keys():
+                normal_alt, normal_vaf = _sv_counts({"AD": fmap["NAD"], "DP": fmap["NDP"]})
+            if normal_col is not None and len(cols) > 9 + normal_col:
+                control = dict(zip(cols[8].split(":"), cols[9 + normal_col].split(":"), strict=False))
+                normal_alt, normal_vaf = _sv_counts(control)
+                if normal_vaf is None and control.get("VAF") not in (None, "", "."):
+                    normal_vaf = float(control["VAF"].split(",")[0])
+            if vaf is not None and not 0 <= vaf <= 1:
+                raise ValueError(f"Invalid SV VAF for {sv_id}")
+            if normal_vaf is not None and not 0 <= normal_vaf <= 1:
+                raise ValueError(f"Invalid normal SV VAF for {sv_id}")
             if support < min_support:
                 continue
             events.append(
@@ -213,8 +185,12 @@ def parse_sv_vcf(
                     support_reads=support,
                     haplotype=haplotype,
                     is_unmated=is_unmated,
+                    normal_support=normal_alt,
+                    normal_vaf=normal_vaf,
                 )
             )
+    if not hdr:
+        raise ValueError(f"Missing #CHROM header in {path}")
     return tuple(events)
 
 
@@ -222,6 +198,8 @@ def extract_sv_breakpoints(events: Sequence[SvEvent]) -> dict[str, list[int]]:
     """Collect per-chromosome SV breakpoint coordinates for CN segmentation hints."""
     out: dict[str, list[int]] = defaultdict(list)
     for ev in events:
+        if (ev.normal_vaf or 0) >= MAX_NORMAL_VAF:
+            continue
         out[canonical_chrom(ev.chrom1)].append(ev.pos1)
         if not ev.is_unmated and (ev.chrom2 != ev.chrom1 or abs(ev.pos2 - ev.pos1) >= 1000):
             out[canonical_chrom(ev.chrom2)].append(ev.pos2)
@@ -230,10 +208,11 @@ def extract_sv_breakpoints(events: Sequence[SvEvent]) -> dict[str, list[int]]:
 
 def annotate_svs(
     events: Sequence[SvEvent],
-    cn_result: CopyNumberResult,
+    cn_result: CopyNumberResult | None = None,
     *,
     genome_build: str = "GRCh38",
     gene_intervals: Mapping[str, tuple[str, int, int]] | None = None,
+    purity: float | None = None,
     flank_bp: int = 250_000,
     cluster_window_bp: int = 5_000_000,
     output_tsv: str | Path | None = None,
@@ -244,44 +223,53 @@ def annotate_svs(
     SV CCF, CN-change consistency, complex-event clusters (chromothripsis / BFB
     candidates), and focal immune-escape/HLA gene disruptions.
     """
-    loci = dict(GRCH38_IMMUNE_LOCI if genome_build.upper().startswith("GRCH38") else GRCH37_IMMUNE_LOCI)
-    if gene_intervals:
-        for gene, (c, s, e) in gene_intervals.items():
-            loci[gene] = (canonical_chrom(c), int(s), int(e))
+    loci = gene_loci(genome_build, gene_intervals)
+    if purity is not None and not 0 < purity <= 1:
+        raise ValueError("Expected purity in (0, 1]")
 
-    # Group events per chromosome to identify high-density complex clusters.
+    segments = cn_result.segments if cn_result else ()
     by_chrom: dict[str, list[int]] = defaultdict(list)
     for idx, ev in enumerate(events):
-        by_chrom[canonical_chrom(ev.chrom1)].append(idx)
+        if (ev.normal_vaf or 0) < MAX_NORMAL_VAF:
+            by_chrom[canonical_chrom(ev.chrom1)].append(idx)
 
     cluster_labels: dict[int, tuple[str, str]] = {}
-    cluster_num = 0
     for chrom, indices in by_chrom.items():
-        sorted_idx = sorted(indices, key=lambda i: events[i].pos1)
-        run: list[int] = []
-        for i in sorted_idx:
-            if not run or events[i].pos1 - events[run[-1]].pos1 <= cluster_window_bp:
-                run.append(i)
-            else:
-                if len(run) >= 4:
-                    cluster_num += 1
-                    cid = f"CL_{chrom}_{cluster_num}"
-                    for r_i in run:
-                        cluster_labels[r_i] = (cid, "chromothripsis_candidate")
-                run = [i]
-        if len(run) >= 4:
-            cluster_num += 1
-            cid = f"CL_{chrom}_{cluster_num}"
-            for r_i in run:
-                cluster_labels[r_i] = (cid, "chromothripsis_candidate")
+        groups: list[list[int]] = []
+        for i in sorted(indices, key=lambda i: events[i].pos1):
+            if not groups or events[i].pos1 - events[groups[-1][0]].pos1 > cluster_window_bp:
+                groups.append([])
+            groups[-1].append(i)
+        for number, group in enumerate(groups, 1):
+            if len(group) < 4:
+                continue
+            members = [events[i] for i in group]
+            ends = [
+                pos
+                for e in members
+                for c, pos in ((e.chrom1, e.pos1), (e.chrom2, e.pos2))
+                if canonical_chrom(c) == chrom
+            ]
+            lo, hi = min(ends), max(ends)
+            states = {
+                seg.cn_total
+                for seg in segments
+                if canonical_chrom(seg.chrom) == chrom and seg.start < hi and seg.end >= lo
+            }
+            # Clustered simple deletions alone do not suggest shattering.
+            mixed = len({e.svtype for e in members}) > 1 or any(e.svtype == "INV" for e in members)
+            label = "chromothripsis_candidate" if mixed and len(states) > 1 else "clustered_breakpoints"
+            for i in group:
+                cluster_labels[i] = (f"CL_{chrom}_{number}", label)
 
-    purity = max(cn_result.purity, 1e-4)
+    if purity is None:
+        purity = cn_result.purity if cn_result and cn_result.purity_identifiable else None
     annotated: list[AnnotatedSv] = []
 
     for idx, ev in enumerate(events):
         c1 = canonical_chrom(ev.chrom1)
-        left_seg = lookup_segment(cn_result.segments, c1, max(0, ev.pos1 - flank_bp), max(1, ev.pos1 - 1))
-        right_seg = lookup_segment(cn_result.segments, c1, ev.pos1, ev.pos1 + flank_bp)
+        left_seg = lookup_segment(segments, c1, max(0, ev.pos1 - flank_bp), max(1, ev.pos1 - 1))
+        right_seg = lookup_segment(segments, c1, ev.pos1, ev.pos1 + flank_bp)
 
         left_cn = float(left_seg.cn_total) if left_seg is not None else None
         right_cn = float(right_seg.cn_total) if right_seg is not None else None
@@ -290,12 +278,28 @@ def annotate_svs(
         local_cn = (
             max(left_cn, right_cn)
             if (left_cn is not None and right_cn is not None)
-            else (left_cn if left_cn is not None else (right_cn if right_cn is not None else cn_result.ploidy))
+            else (left_cn if left_cn is not None else (right_cn if right_cn is not None else None))
         )
         jcn: float | None = None
         sv_ccf: float | None = None
-        if ev.vaf is not None:
-            jcn_val = ev.vaf * (2.0 * (1.0 - purity) + purity * local_cn) / purity
+        # A shared event VAF is a pooled observation across both breakends.
+        sex = cn_result.inferred_sex if cn_result else "unknown"
+        n1 = normal_cn_for_interval(c1, ev.pos1 - 1, ev.pos1, sex, genome_build)
+        denominators = []
+        mate_cn = None
+        if purity is not None and local_cn is not None:
+            denominators.append((1 - purity) * n1 + purity * local_cn)
+        if not ev.is_unmated and (ev.chrom2, ev.pos2) != (ev.chrom1, ev.pos1):
+            mate = [
+                lookup_segment(segments, ev.chrom2, max(0, ev.pos2 - flank_bp), ev.pos2),
+                lookup_segment(segments, ev.chrom2, ev.pos2, ev.pos2 + flank_bp),
+            ]
+            mate_cn = max((seg.cn_total for seg in mate if seg is not None), default=None)
+            if mate_cn is not None and purity is not None:
+                n2 = normal_cn_for_interval(ev.chrom2, ev.pos2 - 1, ev.pos2, sex, genome_build)
+                denominators.append((1 - purity) * n2 + purity * mate_cn)
+        if ev.vaf is not None and purity and denominators and (ev.normal_vaf or 0) < MAX_NORMAL_VAF:
+            jcn_val = ev.vaf * sum(denominators) / len(denominators) / purity
             jcn = round(max(0.0, jcn_val), 3)
             denom = max(1.0, abs(delta_cn)) if (delta_cn is not None and abs(delta_cn) >= 0.5) else 1.0
             sv_ccf = round(min(1.0, max(0.0, jcn / denom)), 4)
@@ -335,7 +339,7 @@ def annotate_svs(
         span_hi = max(ev.pos1, ev.pos2) if same_chrom else ev.pos1 + 1
 
         for gene, (gc, gs, ge) in loci.items():
-            if same_chrom and ev.svtype in ("DEL", "DUP", "INV") and (span_hi - span_lo) <= 10_000_000:
+            if same_chrom and ev.svtype in ("DEL", "DUP", "INV"):
                 if gc == c1 and span_lo <= ge and span_hi >= gs:
                     hit_genes.append(gene)
             else:
@@ -355,6 +359,7 @@ def annotate_svs(
         annotated.append(
             AnnotatedSv(
                 event=ev,
+                mate_cn=mate_cn,
                 left_cn=left_cn,
                 right_cn=right_cn,
                 delta_cn=delta_cn,
@@ -380,7 +385,7 @@ def write_sv_annotations_tsv(annotated: Sequence[AnnotatedSv], path: str | Path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "sv_id\tchrom1\tpos1\tchrom2\tpos2\tsvtype\tvaf\tsupport_reads\t"
-        "left_cn\tright_cn\tdelta_cn\tjcn\tsv_ccf\tevent_class\tcluster_id\taffected_genes\timmune_impact"
+        "left_cn\tright_cn\tdelta_cn\tjcn\tsv_ccf\tevent_class\tcluster_id\taffected_genes\timmune_impact\tcn_consistent\thaplotype\tis_unmated\tnormal_support\tnormal_vaf\tmate_cn"
     ]
     for a in annotated:
         ev = a.event
@@ -393,6 +398,10 @@ def write_sv_annotations_tsv(annotated: Sequence[AnnotatedSv], path: str | Path)
             f"{'' if a.junction_copy_number is None else f'{a.junction_copy_number:.3f}'}\t"
             f"{'' if a.sv_ccf is None else f'{a.sv_ccf:.4f}'}\t"
             f"{a.event_class}\t{a.cluster_id or ''}\t{','.join(a.affected_genes)}\t{a.immune_impact or ''}"
+            + "".join(
+                "\t" + ("" if value is None else str(value))
+                for value in (a.cn_consistent, ev.haplotype, ev.is_unmated, ev.normal_support, ev.normal_vaf, a.mate_cn)
+            )
         )
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out

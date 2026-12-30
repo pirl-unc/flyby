@@ -1,0 +1,20 @@
+##fileformat=VCFv4.2
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">
+##INFO=<ID=ANN,Number=.,Type=String,Description="Allele|Annotation|Annotation_Impact|Gene_Name">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	NORMAL	TUMOR
+1	10000	.	C	T	.	PASS	.	AD	80,0	70,30
+1	11000	.	C	T	.	PASS	.	AD	80,0	71,29
+1	12000	.	C	T	.	PASS	.	AD	80,0	69,31
+1	13000	.	C	T	.	PASS	.	AD	80,0	73,27
+1	14000	.	C	T	.	PASS	.	AD	80,0	72,28
+1	15000	.	C	T	.	PASS	.	AD	80,0	70,30
+1	16000	.	C	T	.	PASS	.	AD	80,0	69,31
+1	17000	.	C	T	.	PASS	.	AD	80,0	68,32
+1	18000	.	C	T	.	PASS	.	AD	80,0	72,28
+1	19000	.	C	T	.	PASS	.	AD	80,0	70,30
+1	20000	.	C	T	.	PASS	.	AD	80,0	91,9
+1	21000	.	C	T	.	PASS	.	AD	80,0	93,7
+1	22000	.	C	T	.	PASS	.	AD	80,0	90,10
+1	23000	.	C	T	.	PASS	.	AD	80,0	91,9
+1	24000	.	C	T	.	PASS	.	AD	80,0	92,8
+15	44711500	.	C	T	.	PASS	ANN=T|stop_gained|HIGH|B2M	AD	80,0	71,29

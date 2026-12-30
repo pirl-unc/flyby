@@ -1,0 +1,270 @@
+"""Thin command-line interface for ``flyby``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from dataclasses import fields, replace
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .clonality import write_clonality_tsv
+from .cn import write_cn_segments_tsv
+from .common import BUILDS, open_text
+from .models import RnaContextResult, ScreenResult, TumorProfile
+from .pipeline import Settings, load_screen_yaml, run
+from .sv import write_sv_annotations_tsv
+from .version import __version__
+
+
+def parse_alleles_arg(raw: str | None) -> list[str]:
+    """Parse a comma-separated list of MHC alleles."""
+    if not raw:
+        return []
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+
+
+COMMANDS = {
+    "run": "Profile a specimen and write a results directory.",
+    "screen": "Write reusable preliminary evidence as YAML.",
+    "cn": "Estimate paired copy number or report relative depth.",
+    "clone": "Fit mutation cell fractions and clusters.",
+    "sv": "Reconcile structural variants with copy number.",
+    "rna": "Summarize expression and RNA allele support.",
+    "hla": "Export MHC and antigen-presentation status.",
+    "cells": "Analyze cell counts and write per-cluster tables.",
+    "qc": "Summarize read quality and sample evidence.",
+}
+
+
+def _arguments(p: argparse.ArgumentParser, command: str) -> None:
+    p.add_argument("--quiet", action="store_true", help="Suppress stdout.")
+    aliases = {
+        "run": "--output-dir",
+        "cells": "--output-dir",
+        "cn": "--output-tsv",
+        "sv": "--output-tsv",
+        "clone": "--output-tsv",
+    }
+    p.add_argument(
+        "-o",
+        "--output",
+        aliases.get(command, "--output-json" if command != "screen" else "--output-yaml"),
+        required=command == "run",
+        help="Results directory." if command in ("run", "cells") else "Output file.",
+    )
+    p.add_argument("--patient-id")
+    p.add_argument("--sample-id")
+    p.add_argument("--genome-build", choices=BUILDS)
+    p.add_argument("--assay", choices=("wgs", "wes", "panel"))
+    p.add_argument("--preservation", choices=("unknown", "fresh", "frozen", "ffpe"))
+    p.add_argument("--backend", help="auto, numpy or parakeet:<target>")
+    p.add_argument("--reference-filename", "--reference", help="Indexed reference FASTA for CRAM and GC.")
+    p.add_argument("--gene-bed", help="BED4 spans to add or override gene coordinates.")
+    p.add_argument("--screen-yaml", help="Reuse evidence from a previous screen.")
+    dna = p.add_argument_group("DNA and somatic variants")
+    dna.add_argument("--scan-depth", action=argparse.BooleanOptionalAction, help="Compute coverage from alignments.")
+    if command == "run":
+        dna.add_argument("--fit-mutations", action=argparse.BooleanOptionalAction, help="Fit mutation clusters.")
+    dna.add_argument("--depth-bins", "--cn-bins", help="Paired depth and BAF JSON.")
+    for name in (
+        "tumor-bam",
+        "normal-bam",
+        "germline-vcf",
+        "targets",
+        "somatic-vcf",
+        "coding-vcf",
+        "sv-vcf",
+        "tumor-sample",
+        "normal-sample",
+    ):
+        dna.add_argument("--" + name)
+    rna = p.add_argument_group("RNA and MHC")
+    rna.add_argument("--expression-tpm", "--expression-tsv", help="Gene symbol and TPM table.")
+    rna.add_argument("--cancer-type-hint", "--cancer-type")
+    rna.add_argument("--typed-alleles", "--alleles", type=parse_alleles_arg, help="Comma-separated typed alleles.")
+    for name in ("rna-bam", "rna-vcf", "rna-sample", "background-tpm", "hla-fasta"):
+        rna.add_argument("--" + name)
+    for name in ("hla-dna-counts", "normal-hla-dna-counts", "hla-rna-counts"):
+        rna.add_argument("--" + name, help="JSON file mapping typed alleles to counts.")
+    rna.add_argument("--include-class-ii", action="store_true", help="Include classical HLA-II in candidate searches.")
+    rna.add_argument("--infer-hla", action=argparse.BooleanOptionalAction)
+    if command in ("run", "cells", "qc"):
+        cells = p.add_argument_group("Single-cell evidence")
+        for name in (
+            "cells",
+            "cell-evidence",
+            "cell-bam",
+            "cell-reference",
+            "cell-targets",
+            "tumor-cluster",
+            "reference-cluster",
+            "cell-layer",
+            "cluster-col",
+        ):
+            cells.add_argument("--" + name)
+        cells.add_argument("--deduplicate-umis", action=argparse.BooleanOptionalAction)
+        p.add_argument("--reads", help="FASTQ, FASTA or alignments for quality checks.")
+        p.add_argument("--contaminant-fasta")
+        p.add_argument("--adapter-sequence", dest="adapter_sequences", action="append")
+        p.add_argument("--nonhuman-contig", dest="nonhuman_contigs", action="append", metavar="CONTIG=NAME")
+    parameters = p.add_argument_group("Analysis settings")
+    for field in fields(Settings):
+        if field.name in {
+            "include_class_ii",
+            "fit_mutations",
+            "scan_depth",
+            "assay",
+            "preservation",
+            "backend",
+            "infer_hla",
+            "deduplicate_umis",
+        }:
+            continue
+        flags = ["--" + field.name.replace("_", "-")]
+        if field.name == "max_clonality_variants":
+            flags.append("--max-variants")
+        kind = {"int": int, "float": float, "str": str}[str(field.type).split()[0]]
+        parameters.add_argument(*flags, type=kind, help=f"Default {field.default}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="flyby", description="Explore tumor, RNA, immune and quality evidence.")
+    parser.add_argument("--version", action="version", version=f"flyby {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in COMMANDS.items():
+        p = sub.add_parser(
+            name,
+            aliases=["integrate"] if name == "run" else [],
+            help=help_text,
+            argument_default=argparse.SUPPRESS,
+            description=help_text,
+        )
+        _arguments(p, name)
+    return parser
+
+
+def _screen(p: TumorProfile) -> ScreenResult:
+    # A provisional reference match must never re-enter as a confirmed genotype.
+    alleles = [a for a in p.hla_immune.alleles if not a.inferred]
+    rna = p.rna_context
+    rna_counts = {a.allele: a.rna_reads for a in alleles if a.rna_reads is not None}
+    if rna_counts:
+        rna = replace(rna or RnaContextResult(source="rna_alignment"), hla_rna_counts=rna_counts)
+    return ScreenResult(
+        patient_id=p.patient_id,
+        genome_build=p.genome_build,
+        cn_preliminary=p.cn,
+        rna_context=rna,
+        hla_dna_counts={a.allele: a.dna_reads for a in alleles if a.dna_reads is not None},
+        normal_hla_dna_counts={a.allele: a.normal_dna_reads for a in alleles if a.normal_dna_reads is not None},
+        warnings=p.warnings,
+    )
+
+
+def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
+    if cmd == "screen":
+        return _screen(p).to_dict()
+    if cmd == "rna":
+        rna = _screen(p).rna_context
+        if not rna:
+            raise ValueError("Provide gene TPM or RNA allele evidence")
+        return rna.to_dict()
+    if cmd == "cn":
+        if not p.cn:
+            if not p.relative_depth:
+                raise ValueError("Provide depth bins or tumor alignments")
+            if out:
+                from .report import write_table
+
+                write_table(Path(out), p.relative_depth)
+            return {"relative_depth": list(p.relative_depth), "purity": None}
+        if out:
+            write_cn_segments_tsv(p.cn, out)
+        result = p.cn.to_dict()
+        result["n_segments"] = len(result.pop("segments"))
+        return result
+    if cmd == "sv":
+        if "sv_vcf" not in p.metadata["inputs"]:
+            raise ValueError("Provide --sv-vcf")
+        if out:
+            write_sv_annotations_tsv(p.annotated_svs, out)
+        return {"n_svs": len(p.annotated_svs), "immune_hits": sum(bool(a.immune_impact) for a in p.annotated_svs)}
+    if cmd == "clone":
+        if not p.clonality:
+            raise ValueError("No fit. Check DNA purity and variant counts or use flyby run for the evidence table.")
+        if out:
+            write_clonality_tsv(p.clonality, out)
+        return p.clonality.to_dict()
+    if cmd == "hla":
+        return p.hla_immune.to_vaxrank_mhc_allele_status()
+    if cmd == "qc":
+        return {**p.qc, "warnings": list(p.warnings)}
+    if cmd == "cells":
+        if not p.cells:
+            raise ValueError("Provide --cells")
+        return p.cells.summary()
+    return {
+        "patient_id": p.patient_id,
+        "assessment": p.qc["sample_assessment"],
+        "purity": p.purity.estimate,
+        "n_mutations": len(p.mutations),
+        "n_segments": len(p.cn.segments) if p.cn else 0,
+        "n_hla_alleles": len(p.hla_immune.alleles),
+        "output_dir": out,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Handle input errors consistently across commands."""
+    parser = build_parser()
+    options = vars(parser.parse_args(argv))
+    cmd = options.pop("command")
+    out = options.pop("output", None)
+    quiet = options.pop("quiet", False)
+    try:
+        if path := options.pop("screen_yaml", None):
+            screen = load_screen_yaml(path)
+            options["screen_result"] = screen
+            options.setdefault("genome_build", screen.genome_build)
+        if "nonhuman_contigs" in options:
+            if any("=" not in v or not all(v.split("=", 1)) for v in options["nonhuman_contigs"]):
+                raise ValueError("Expected --nonhuman-contig CONTIG=NAME")
+            options["nonhuman_contigs"] = dict(v.split("=", 1) for v in options["nonhuman_contigs"])
+        for key in ("hla_dna_counts", "normal_hla_dna_counts", "hla_rna_counts"):
+            if key in options:
+                with open_text(options[key]) as f:
+                    counts = json.load(f)
+                if not isinstance(counts, dict) or any(type(v) is not int or v < 0 for v in counts.values()):
+                    raise ValueError("Expected nonnegative integer allele counts")
+                options[key] = counts
+        if cmd in {"run", "integrate", "cells"}:
+            if cmd == "cells" and "cells" not in options:
+                raise ValueError("Provide --cells")
+            options["output_dir"] = out
+        elif out:
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+        if cmd in {"cn", "clone", "sv", "qc"}:
+            options.setdefault("infer_hla", False)
+        if cmd in {"qc", "rna", "hla"}:
+            options.setdefault("scan_depth", bool(options.get("targets") or options.get("germline_vcf")))
+        if cmd not in {"run", "integrate", "clone"}:
+            options["fit_mutations"] = False
+        profile = run(**options)
+        payload = _result(profile, cmd, out)
+        text = (
+            yaml.safe_dump(payload, sort_keys=False)
+            if cmd == "screen"
+            else json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        )
+        if out and cmd in {"rna", "screen", "hla", "qc"}:
+            Path(out).write_text(text, encoding="utf-8")
+        elif not quiet:
+            sys.stdout.write(text)
+    except (ValueError, TypeError, KeyError, IndexError, OSError, ImportError, RuntimeError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    return 0

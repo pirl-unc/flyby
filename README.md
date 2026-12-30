@@ -1,38 +1,90 @@
-# ponder
+# Flyby
 
-Two-stage tumor genome and immune-competence profiler for Python 3.11+ (zero R, Java, or Perl):
+Flyby gives a first look at one specimen's tumor genome, gene expression and immune landscape. Start with a mutation list, matched depth bins, gene TPM, aligned reads or single-cell counts. Run the same command with more evidence to refine the profile. Open **summary.md** first, then inspect the tables behind each finding.
 
-1. **Step 1 — Early parallel screening (`ponder screen`)** *(zero somatic VCF required)*:
-   - **DNA preview:** normal sex karyotype (`XY`/`XX`), multi-resolution read-depth + germline het-SNP BAF copy number & LOH (`PAR1`/`PAR2` diploid scaling and non-PAR male `chrX`/`chrY` BAF-free segmentation), preliminary purity/ploidy/WGD, and allele-specific HLA DNA 21-mer read counts.
-   - **RNA context (`ponder rna`, runnable in parallel):** lightweight RNA deconvolution (delegating to `pirlygenes` / `trufflepig` when installed for lineage, RNA purity prior, and TME/APM activity without plotting/UI overhead), paired DNA/RNA donor concordance, and allele-specific HLA RNA 21-mer counts.
-2. **Step 2 — Comprehensive somatic integration (`ponder integrate`)** *(once somatic SNVs/indels + SVs arrive)*:
-   - **Joint CN / LOH / purity / ploidy (`ponder cn`):** combines WGS depth + phased germline het BAF + somatic SNV VAF peaks + RNA purity prior + SV breakpoint hints (`cn_segments.tsv`).
-   - **WGS CN ↔ SV reconciliation (`ponder sv`):** computes left/right breakpoint `ΔCN`, Junction Copy Number (`JCN`), SV CCF, unmated breakend arm-CN interpretation, complex-event clustering, and focal immune/driver SV disruption.
-   - **Parakeet CAVI clonality (`ponder clone`):** forces 100% of coding somatic variants (SNVs + indels) plus strided genome-wide somatic SNVs onto a `[0.01, 1.00]` CCF grid conditioned on joint CN and purity (`clonality.tsv`).
-   - **Integrated HLA-LOH & immune competence (`ponder hla`):** synthesizes joint purity, `chr6p` allele-specific CN, Parakeet-accelerated 21-mer DNA/RNA HLA allele counts (`IPD-IMGT/HLA` via `datacache`, species-agnostic parsing via `mhcgnomes`), somatic HLA/APM SNVs/indels, and HLA/immune-locus SVs (using curated gene sets from `pirlygenes`) into Vaxrank-native `mhc_allele_status.json` and `tumor_state.yaml`.
+Flyby is exploratory research software for human GRCh37 and GRCh38 data. It cannot diagnose cancer, certify a normal specimen or establish treatment eligibility. It makes no therapy recommendations.
 
-## Quick Start
+Install from [PyPI](https://pypi.org/project/flyby/) with `pip install flyby` or add extras such as `pip install 'flyby[bam,rna]'`.
 
-```python
-import ponder
+## Try it
 
-# Step 1: fast early pass (DNA and/or RNA, no somatic VCF needed)
-dna_screen = ponder.screen_dna(depth_bins, typed_alleles=["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02"])
-rna_ctx = ponder.contextualize_rna(expression_tpm)
-
-# Step 2: full integration once somatic SNVs/indels + SVs are ready
-profile = ponder.integrate(
-    depth_bins=depth_bins,
-    somatic_vcf="somatic.vcf.gz",
-    coding_vcf="coding.vcf.gz",
-    sv_vcf="sv.vcf.gz",
-    typed_alleles=["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02"],
-    rna_context=rna_ctx,
-    output_dir="out/ponder",
-)
-```
+From this checkout in a Python 3.11+ environment, run the synthetic example.
 
 ```sh
-ponder screen --cn-bins cn_bins.json --alleles HLA-A*01:01,HLA-B*08:01 -o out/screen.yaml
-ponder integrate --cn-bins cn_bins.json --somatic-vcf somatic.vcf.gz --coding-vcf coding.vcf.gz --sv-vcf sv.vcf.gz --alleles HLA-A*01:01,HLA-B*08:01 -o out/
+python -m pip install -e .
+flyby run --patient-id demo --sample-id biopsy \
+  --somatic-vcf examples/somatic.vcf --expression-tsv examples/expression.tsv \
+  -o out/demo
 ```
+
+The example has two groups of allele fractions, high bulk B2M expression and a synthetic predicted stop in B2M. Both observations belong in the report. A stop in one copy does not establish total loss of function. All 16 passing alleles appear in `mutations.tsv`. The model assumes diploid loci because the example has no depth bins.
+
+The same analysis is available from Python.
+
+```python
+import flyby
+
+sample = flyby.run(
+    somatic_vcf="examples/somatic.vcf",
+    expression_tpm="examples/expression.tsv",
+    output_dir="out/python",
+)
+print(sample.purity)
+print(sample.qc["sample_assessment"])
+print(flyby.summary_markdown(sample))
+```
+
+### Choose inputs
+
+| Available data | Add to `flyby run` | What to expect |
+|---|---|---|
+| WGS | `--tumor-bam tumor.bam --normal-bam normal.bam` | Matched depth and rough segmentation. A tumor BAM alone gives relative coverage. |
+| WES | `--assay wes --targets capture.bed` with paired BAMs | Capture depth and a wider purity sensitivity range. |
+| Precomputed depth | `--cn-bins bins.json` | Skip alignment depth extraction. Optional minor BAF supports allelic imbalance. |
+| Germline sites | `--germline-vcf sites.vcf.gz` with paired BAMs | Estimate BAF from normal heterozygotes and check discordant genotypes. |
+| Somatic sites | `--somatic-vcf calls.vcf.gz` | Allele counts, consequences and conditional clonality where supported. |
+| Additional calls | `--coding-vcf coding.vcf --sv-vcf structural.vcf` | Merge duplicate alleles, annotate SVs and guide segmentation. |
+| Expression | `--expression-tsv genes.tsv` | Immune genes and marker scores. Add `--background-tpm control.tsv` for mixture scenarios. |
+| RNA allele evidence | `--rna-bam rna.bam` or `--rna-vcf rna.vcf` | Read support at DNA variant sites. RNA BAM can also give HLA balance. |
+| HLA | `--alleles 'HLA-A*01:01,HLA-A*02:01' --hla-fasta alleles.fa` | Count discriminating reads in available DNA and RNA alignments. |
+| Single cells | `--cells cells.h5ad --reference-cluster immune` | Cluster expression, relative dosage windows with gene positions and candidate tumor clusters. |
+| Barcoded alignments | `--cell-bam cells.bam --cell-reference genome.fa` with cells | Count known alleles and discover candidate RNA mismatches. The optional FASTA enables a full scan. |
+| Sequence QC | `--reads reads.fastq.gz --contaminant-fasta markers.fa` | Sample base qualities, adapters and supplied nonhuman markers. Raw FASTQ alone provides QC. |
+
+Use a separate output directory per specimen and run. The default DNA model is WGS. Choose `--assay wes` or `--assay panel` for capture. Specify `--preservation ffpe` for fixation warnings and broader ranges. Supply `--tumor-sample` and `--normal-sample` for ambiguous VCF columns. Use `--purity 0.65` to condition estimates on an independent measurement.
+
+### Optional dependencies
+
+Install only the extras you need, for example `python -m pip install -e '.[bam,parakeet]'`.
+
+| Extra | Purpose |
+|---|---|
+| `bam` | Pysam for indexed BAM, CB barcodes, pileups and FASTQ |
+| `rna` | Pirlygenes panels, Pandas 3 and Trufflepig expression decomposition |
+| `singlecell` | AnnData input. TSV and NumPy work in the base install. |
+| `parakeet` | Compiled CN grid, clonality and HLA lookup kernels |
+| `all` | All analysis extras |
+
+The first alignment run with MHC reads can download a pinned IPD-IMGT/HLA FASTA via Datacache. Supply a local `--hla-fasta` for offline use. Without typed alleles, `--no-infer-hla` skips candidate search. A provisional 21-mer match needs independent confirmation.
+
+### Run stages separately
+
+```python
+import flyby
+
+bins = "tests/fixtures/real_melanoma_shard_cn_bins.json"
+preview = flyby.screen(patient_id="example", depth_bins=bins)
+refined = flyby.run(screen_result=preview, depth_bins=bins,
+                    expression_tpm={"B2M": 18.0, "TAP1": 4.0})
+print(refined.cn.inferred_sex)
+```
+
+Pass the original bins again for a joint refit. Without bins the previous segments stay fixed. Keep evidence from different specimens separate. Individual entry points include `profile_cn`, `contextualize_rna`, `profile_hla`, `annotate_svs`, `estimate_purity`, `fit_clonality`, `profile_cells` and `read_qc`. The CLI has `screen`, `cn`, `rna`, `sv`, `clone`, `hla`, `cells` and `qc` subcommands. `integrate` runs the same analysis as `run`.
+
+- [Input formats and output tables](https://github.com/pirl-unc/flyby/blob/main/docs/io.md)
+- [Command and Python reference](https://github.com/pirl-unc/flyby/blob/main/docs/reference.md)
+- [Public benchmarks and known errors](https://github.com/pirl-unc/flyby/blob/main/docs/benchmarks.md)
+- [Methods, limitations and validation](https://github.com/pirl-unc/flyby/blob/main/docs/technical-report.md)
+- [Development and release checks](https://github.com/pirl-unc/flyby/blob/main/RELEASING.md)
+
+Flyby was originally named Ponder. Use `flyby` for the distribution, import and executable. The GitHub project currently lives at [pirl-unc/flyby](https://github.com/pirl-unc/flyby).

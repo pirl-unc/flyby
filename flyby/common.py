@@ -1,0 +1,66 @@
+"""Shared input conventions and thresholds."""
+
+import gzip
+from pathlib import Path
+from typing import IO
+
+MAX_NORMAL_VAF = 0.10
+BUILDS = ("GRCh37", "GRCh38")
+
+
+def validate_build(build: str) -> str:
+    if build not in BUILDS:
+        raise ValueError(f"Unsupported genome build {build!r}. Choose GRCh37 or GRCh38.")
+    return build
+
+
+def open_text(path: str | Path) -> IO[str]:
+    if str(path).lower().endswith((".gz", ".bgz", ".bgzf")):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
+
+
+def parse_info_map(info_str: str) -> dict[str, str]:
+    """Parse a VCF INFO column into a key-value dict."""
+    out: dict[str, str] = {}
+    if not info_str or info_str == ".":
+        return out
+    for token in info_str.split(";"):
+        if "=" in token:
+            k, v = token.split("=", 1)
+            out[k] = v
+        elif token:
+            out[token] = "true"
+    return out
+
+
+def alignment(path: str | Path, reference_filename: str | Path | None = None, *, indexed: bool = True):
+    """Open BAM/CRAM with explicit reference and check indexed random access early."""
+    import importlib
+
+    try:
+        pysam = importlib.import_module("pysam")
+    except ImportError as exc:
+        raise ImportError("Install flyby[bam] to read alignments") from exc
+    bam = pysam.AlignmentFile(str(path), reference_filename=str(reference_filename) if reference_filename else None)
+    if indexed and not bam.has_index():
+        bam.close()
+        raise ValueError(f"Missing alignment index for {path}. Run samtools index on a coordinate-sorted file.")
+    return bam
+
+
+def canonical_chrom(chrom: str) -> str:
+    """Normalize contig names to ``chr1..chr22``, ``chrX``, ``chrY``, ``chrM``."""
+    raw = chrom.strip()
+    if raw.lower().startswith("chr"):
+        suffix = raw[3:]
+    else:
+        suffix = raw
+    upper = suffix.upper()
+    if upper in ("MT", "M"):
+        return "chrM"
+    if upper in ("X", "Y"):
+        return f"chr{upper}"
+    if upper.isdigit():
+        return f"chr{int(upper)}"
+    return raw

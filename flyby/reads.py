@@ -1,0 +1,590 @@
+"""Streaming alignment summaries, matched depth and transcript evidence. Pysam stays optional."""
+
+from __future__ import annotations
+
+import importlib
+import itertools
+import random
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .cn import AUTOSOMES, NUCLEAR_CHROMS, canonical_chrom
+from .common import alignment, open_text
+from .hla import encode_kmers_2bit
+from .models import DepthBin
+from .variants import Variant
+
+
+def pysam_module() -> Any:
+    try:
+        return importlib.import_module("pysam")
+    except ImportError as exc:
+        raise ImportError("Install flyby[bam] to read alignments or FASTQ") from exc
+
+
+def read_qc(
+    path: str | Path,
+    *,
+    nonhuman_contigs: Mapping[str, str] | None = None,
+    contaminant_fasta: str | Path | None = None,
+    adapter_sequences: Sequence[str] = (),
+    limit: int = 50000,
+    reference_filename: str | Path | None = None,
+) -> dict[str, Any]:
+    """Check primary reads from a bounded sample. Only explicitly labelled decoys count as foreign."""
+    pysam = pysam_module()
+    counts: Counter[str] = Counter()
+    matches: Counter[str] = Counter()
+    adapters = {"AGATCGGAAGAG", "CTGTCTCTTATA", *(x.upper() for x in adapter_sequences)}
+    if any(not seq or set(seq) - set("ACGT") for seq in adapters):
+        raise ValueError("Adapter sequences must contain only A, C, G and T")
+    adapters.update([x.translate(str.maketrans("ACGT", "TGCA"))[::-1] for x in adapters])
+    markers: dict[int, str] = {}
+    if contaminant_fasta:
+        with pysam.FastxFile(str(contaminant_fasta)) as refs:
+            for ref in refs:
+                for code in encode_kmers_2bit(ref.sequence, 31):
+                    label = markers.setdefault(code, ref.name)
+                    if label != ref.name:
+                        markers[code] = ""
+
+    if contaminant_fasta and not any(markers.values()):
+        raise ValueError("Contaminant FASTA has no usable unique 31-mers")
+
+    def identify(seq: str) -> str:
+        hits = Counter(markers[k] for k in set(encode_kmers_2bit(seq, 31)) if markers.get(k))
+        return next(iter(hits)) if len(hits) == 1 and max(hits.values()) >= 3 else ""
+
+    unplaced: Counter[str] = Counter()
+    n_unplaced = 0
+    fastq = (
+        str(path)
+        .lower()
+        .removesuffix(".gz")
+        .removesuffix(".bgz")
+        .removesuffix(".bgzf")
+        .endswith((".fq", ".fastq", ".fa", ".fasta", ".fna", ".fas"))
+    )
+    decoys = nonhuman_contigs or {}
+    index_counts = {}
+    with pysam.FastxFile(str(path)) if fastq else alignment(path, reference_filename, indexed=False) as handle:
+        if not fastq and handle.has_index():
+            index_counts = {item.contig: item.mapped for item in handle.get_index_statistics()}
+            other = {k: n for k, n in index_counts.items() if canonical_chrom(k) not in NUCLEAR_CHROMS | {"chrM"} and n}
+            index_counts = {
+                "unmapped": handle.unmapped,
+                "mapped": handle.mapped,
+                "noncanonical_contigs": dict(Counter(other).most_common(20)),
+                "nonhuman_contigs": {k: index_counts[k] for k in decoys if k in index_counts},
+            }
+        for read in handle:
+            if not fastq and (read.is_secondary or read.is_supplementary):
+                continue
+            counts["primary_reads"] += 1
+            seq = read.sequence if fastq else read.query_sequence
+            quals = read.get_quality_array() if fastq else read.query_qualities
+            if seq:
+                seq = seq.upper()
+                counts["bases"] += len(seq)
+                counts["unknown_bases"] += seq.count("N")
+                if any(a in seq[:60] or a in seq[-60:] for a in adapters):
+                    counts["adapter_reads"] += 1
+            if quals is not None:
+                counts["quality_bases"] += len(quals)
+                counts["q20_bases"] += int(np.count_nonzero(np.asarray(quals) >= 20))
+            label = ""
+            if not fastq:
+                counts["unmapped"] += read.is_unmapped
+                counts["duplicate"] += read.is_duplicate
+                counts["low_mapq"] += not read.is_unmapped and read.mapping_quality < 20
+                counts["qc_failed"] += read.is_qcfail
+                if not read.is_unmapped and read.mapping_quality >= 20:
+                    label = decoys.get(read.reference_name, "")
+            if not label and markers and seq:
+                label = identify(seq)
+            if label:
+                matches[label] += 1
+            if counts["primary_reads"] >= limit:
+                break
+        # Unplaced reads in coordinate order are usually at the very end.
+        # Report them separately because small files can overlap the prefix.
+        if markers and index_counts.get("unmapped"):
+            for read in handle.fetch("*"):
+                if read.is_secondary or read.is_supplementary or not read.query_sequence:
+                    continue
+                n_unplaced += 1
+                if name := identify(read.query_sequence):
+                    unplaced[name] += 1
+                if n_unplaced >= limit:
+                    break
+    n = counts["primary_reads"]
+    result: dict[str, Any] = {
+        "index_totals": index_counts,
+        "primary_reads": n,
+        "sample": "file_prefix",
+        "limit": limit,
+        "mean_length": round(counts["bases"] / max(n, 1), 1),
+        "q20_fraction": round(counts["q20_bases"] / counts["quality_bases"], 4) if counts["quality_bases"] else None,
+        "adapter_reads": counts["adapter_reads"],
+        "unknown_bases": counts["unknown_bases"],
+        "nonhuman_reads": sum(matches.values()) if markers or (decoys and not fastq) else None,
+        "nonhuman_matches": dict(matches),
+        "unplaced_reads_checked": n_unplaced,
+        "unplaced_marker_matches": dict(unplaced),
+    }
+    if not fastq and n:
+        for name in ("unmapped", "duplicate", "low_mapq", "qc_failed"):
+            result[f"{name}_fraction"] = round(counts[name] / n, 5)
+    return result
+
+
+def reference_names(handle: Any) -> dict[str, str]:
+    return {canonical_chrom(c): c for c in handle.references}
+
+
+def usable_alignment(read: Any) -> bool:
+    return not read.flag & 0xF04 and read.mapping_quality >= 20
+
+
+def alignment_depth(
+    path: str | Path,
+    *,
+    bin_size: int = 1000000,
+    targets: str | Path | None = None,
+    reference_filename: str | Path | None = None,
+) -> dict[tuple[str, int, int], float]:
+    """Return mean aligned bases per genomic interval from primary, nonduplicate reads."""
+    if bin_size <= 0:
+        raise ValueError("Expected positive bin size")
+    depth: dict[tuple[str, int, int], float] = {}
+    with alignment(path, reference_filename) as bam:
+        names = reference_names(bam)
+        if targets:
+            with open_text(targets) as f:
+                for line in f:
+                    if line.startswith(("#", "track", "browser")) or not line.strip():
+                        continue
+                    raw, s, e, *_ = line.split()
+                    chrom, start, end = canonical_chrom(raw), int(s), int(e)
+                    if chrom not in names or not 0 <= start < end:
+                        raise ValueError(f"Invalid or missing BED target {line.strip()}")
+                    bases = sum(
+                        r.get_overlap(start, end) for r in bam.fetch(names[chrom], start, end) if usable_alignment(r)
+                    )
+                    depth[chrom, start, end] = bases / (end - start)
+        else:
+            for chrom, name in names.items():
+                if chrom not in NUCLEAR_CHROMS:
+                    continue
+                length = bam.get_reference_length(name)
+                totals = np.zeros((length + bin_size - 1) // bin_size, dtype=np.int64)
+                for r in bam.fetch(name):
+                    if not usable_alignment(r):
+                        continue
+                    for start, end in r.get_blocks():
+                        while start < end:
+                            i = start // bin_size
+                            stop = min(end, (i + 1) * bin_size)
+                            totals[i] += stop - start
+                            start = stop
+                for i, n in enumerate(totals):
+                    start = i * bin_size
+                    end = min(length, start + bin_size)
+                    depth[chrom, start, end] = int(n) / (end - start)
+    return depth
+
+
+def depth_from_bams(
+    tumor_bam: str | Path,
+    normal_bam: str | Path,
+    *,
+    bin_size: int = 1000000,
+    targets: str | Path | None = None,
+    reference_filename: str | Path | None = None,
+) -> tuple[DepthBin, ...]:
+    """Extract paired WGS bins or exome BED targets without inventing a normal track."""
+    tumor = alignment_depth(tumor_bam, bin_size=bin_size, targets=targets, reference_filename=reference_filename)
+    normal = alignment_depth(normal_bam, bin_size=bin_size, targets=targets, reference_filename=reference_filename)
+    if not tumor or tumor.keys() != normal.keys():
+        raise ValueError("Tumor and normal intervals differ or are empty")
+    gc = {}
+    if reference_filename:
+        with pysam_module().FastaFile(str(reference_filename)) as fasta:
+            names = reference_names(fasta)
+            for key in tumor:
+                chrom, start, end = key
+                if chrom not in names or end > fasta.get_reference_length(names[chrom]):
+                    raise ValueError(f"Inconsistent reference for depth interval {key}")
+                seq = fasta.fetch(names[chrom], start, end).upper()
+                n = sum(seq.count(base) for base in "ACGT")
+                if n:
+                    gc[key] = (seq.count("G") + seq.count("C")) / n
+    return tuple(DepthBin(*key, tumor[key], normal[key], gc_fraction=gc.get(key)) for key in tumor)
+
+
+def relative_depth(
+    tumor_bam: str | Path,
+    bin_size: int,
+    *,
+    targets: str | Path | None = None,
+    reference_filename: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Unmatched tumor coverage relative to observed autosomal median, without absolute CN calls."""
+    depth = alignment_depth(tumor_bam, bin_size=bin_size, targets=targets, reference_filename=reference_filename)
+    autosomes = [v for (c, _, _), v in depth.items() if c in AUTOSOMES and v > 0]
+    if not autosomes:
+        return []
+    center = float(np.median(autosomes))
+    return [
+        {"chrom": c, "start": s + 1, "end": e, "depth": round(v, 4), "depth_ratio": round(v / center, 4)}
+        for (c, s, e), v in depth.items()
+    ]
+
+
+def _observed_allele(pr: Any, v: Variant) -> str | None:
+    """Reconstruct a VCF allele across its whole reference span, including inserted bases."""
+    read = pr.alignment
+    q = pr.query_position
+    if q is None or not read.query_sequence:
+        return None
+    if v.is_snv:
+        return read.query_sequence[q] if pr.indel == 0 else "other"
+    end = v.pos - 1 + len(v.ref)
+    if read.reference_end < end:
+        return None
+    # Pairs include insertions immediately following the final reference base.
+    stop = read.query_alignment_end
+    for query, ref, op in read.get_aligned_pairs(with_cigar=True):
+        if ref is not None and ref >= end:
+            if query is not None:
+                stop = query
+            else:
+                return None
+            break
+        if ref is not None and ref >= v.pos - 1 and op == 3:
+            return None
+    if read.query_qualities is not None and any(x < 20 for x in read.query_qualities[q:stop]):
+        return None
+    return read.query_sequence[q:stop]
+
+
+def pileup_counts(
+    path: str | Path,
+    variants: Sequence[Variant],
+    *,
+    by_cell: bool = False,
+    bias: dict[str, dict[str, Any]] | None = None,
+    reference_filename: str | Path | None = None,
+    deduplicate_umis: bool = True,
+) -> dict[str, dict[str, tuple[int, int]]]:
+    """Count complete alleles in sorted windows, sharing seeks across nearby sites."""
+    counts: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
+    if by_cell and bias is not None:
+        raise ValueError("Read bias is available only for bulk observations")
+    if not variants:
+        return {}
+    with alignment(path, reference_filename) as bam:
+        names = reference_names(bam)
+        ordered = sorted(variants, key=lambda v: (v.chrom, v.pos))
+        for (chrom, _), group in itertools.groupby(ordered, key=lambda v: (v.chrom, (v.pos - 1) // 10000)):
+            if chrom not in names:
+                continue
+            positions: dict[int, list[Variant]] = defaultdict(list)
+            for v in group:
+                positions[v.pos - 1].append(v)
+            for col in bam.pileup(
+                names[chrom],
+                min(positions),
+                max(positions) + 1,
+                truncate=True,
+                stepper="nofilter",
+                min_base_quality=20,
+                max_depth=100000,
+            ):
+                for v in positions.get(col.reference_pos, ()):
+                    sites: dict[str, Counter[str]] = defaultdict(Counter)
+                    evidence: Counter[str] = Counter()
+                    seen = set()
+                    for pr in col.pileups:
+                        r = pr.alignment
+                        q = pr.query_position
+                        if q is None or not usable_alignment(r) or (by_cell and not r.has_tag("CB")):
+                            continue
+                        cell = r.get_tag("CB") if by_cell else "bulk"
+                        observed = _observed_allele(pr, v)
+                        if observed is None:
+                            continue
+                        if by_cell and deduplicate_umis and r.has_tag("UB"):
+                            key = (cell, r.get_tag("UB"))
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                        allele = "alt" if observed == v.alt else "ref" if observed == v.ref else "other"
+                        sites[cell][allele] += 1
+                        if bias is not None and allele != "other":
+                            evidence[allele + ("_reverse" if r.is_reverse else "_forward")] += 1
+                            evidence[allele + "_near_end"] += (
+                                min(q - r.query_alignment_start, r.query_alignment_end - 1 - q) < 5
+                            )
+                    if bias is not None and evidence:
+                        flags = []
+                        n_alt = sites["bulk"]["alt"]
+                        n_ref = sites["bulk"]["ref"]
+                        if n_alt >= 5 and n_ref >= 6:
+                            if (
+                                min(evidence["ref_forward"], evidence["ref_reverse"]) >= 3
+                                and min(evidence["alt_forward"], evidence["alt_reverse"]) == 0
+                            ):
+                                flags.append("one_strand")
+                            if evidence["alt_near_end"] == n_alt and evidence["ref_near_end"] <= 0.2 * n_ref:
+                                flags.append("read_ends")
+                        bias[v.mutation_id] = {**evidence, "flags": flags}
+                    for cell, tally in sites.items():
+                        counts[cell][v.mutation_id] = (sum(tally.values()), tally["alt"])
+    return dict(counts)
+
+
+def read_bias_qc(
+    path: str | Path, variants: Sequence[Variant], limit: int = 500, reference_filename: str | Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """Screen a reproducibly spaced subset of SNVs for ALT-only strand and end bias."""
+    sites = [v for v in variants if v.is_snv]
+    if len(sites) > limit:
+        sites = [sites[i * len(sites) // limit] for i in range(limit)]
+    evidence: dict[str, dict[str, Any]] = {}
+    pileup_counts(path, sites, bias=evidence, reference_filename=reference_filename)
+    return evidence
+
+
+def supplement_counts(
+    variants: Sequence[Variant],
+    tumor: str | Path | None,
+    normal: str | Path | None,
+    rna: str | Path | None,
+    rna_calls: Iterable[Variant] = (),
+    *,
+    reference_filename: str | Path | None = None,
+    bias: dict[str, dict[str, Any]] | None = None,
+) -> tuple[Variant, ...]:
+    """Fill missing DNA counts and record RNA support without treating absent coverage as wild type."""
+    missing = [v for v in variants if v.depth is None or v.alt_count is None]
+    if bias is not None:
+        snvs = [v for v in variants if v.is_snv]
+        missing.extend(snvs[:: max(1, (len(snvs) + 499) // 500)])
+    t = (
+        pileup_counts(tumor, list(dict.fromkeys(missing)), bias=bias, reference_filename=reference_filename).get(
+            "bulk", {}
+        )
+        if tumor and missing
+        else {}
+    )
+    n = (
+        pileup_counts(normal, [v for v in variants if v.normal_alt is None], reference_filename=reference_filename).get(
+            "bulk", {}
+        )
+        if normal
+        else {}
+    )
+    r = {v.mutation_id: (v.depth, v.alt_count) for v in rna_calls if v.alt_count is not None}
+    r.update({v.mutation_id: (v.rna_depth, v.rna_alt) for v in variants if v.rna_alt is not None})
+    if rna:
+        unmeasured = [v for v in variants if v.mutation_id not in r]
+        r.update(pileup_counts(rna, unmeasured, reference_filename=reference_filename).get("bulk", {}))
+    out = []
+    for v in variants:
+        d, a = t.get(v.mutation_id, (v.depth, v.alt_count)) if v.alt_count is None else (v.depth, v.alt_count)
+        nd, na = n.get(v.mutation_id, (v.normal_depth, v.normal_alt))
+        rd, ra = r.get(v.mutation_id, (v.rna_depth, v.rna_alt))
+        out.append(
+            replace(
+                v,
+                depth=d,
+                alt_count=a,
+                vaf=a / d if d and a is not None else v.vaf,
+                normal_depth=nd,
+                normal_alt=na,
+                rna_depth=rd,
+                rna_alt=ra,
+            )
+        )
+    return tuple(out)
+
+
+def candidate_cell_snvs(
+    bam_path: str | Path,
+    reference: str | Path,
+    cells: set[str],
+    *,
+    targets: str | Path | None = None,
+    min_alt: int = 1,
+    min_vaf: float = 0.1,
+    deduplicate_umis: bool = True,
+) -> dict[str, dict[str, tuple[int, int]]]:
+    """Scan CB-tagged transcript alignments for recurrent mismatches. They are not somatic calls."""
+    pysam = pysam_module()
+    results: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
+    intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    if targets:
+        with open_text(targets) as f:
+            for line in f:
+                if line.strip() and not line.startswith(("#", "track", "browser")):
+                    c, a, b, *_ = line.split()
+                    intervals[canonical_chrom(c)].append((int(a), int(b)))
+    with alignment(bam_path, reference) as bam, pysam.FastaFile(str(reference)) as fasta:
+        names = reference_names(fasta)
+        for chrom, name in reference_names(bam).items():
+            if chrom not in NUCLEAR_CHROMS:
+                continue
+            if chrom not in names or bam.get_reference_length(name) != fasta.get_reference_length(names[chrom]):
+                raise ValueError(f"Missing or inconsistent reference for {chrom}")
+            start = -1
+            bases = ""
+            spans = sorted(intervals[chrom]) if targets else [(0, bam.get_reference_length(name))]
+            columns = (
+                col
+                for a, b in spans
+                for col in bam.pileup(
+                    name, a, b, truncate=True, stepper="nofilter", min_base_quality=20, max_depth=100000
+                )
+            )
+            for col in columns:
+                if col.nsegments < 6:
+                    continue
+                pos = col.reference_pos
+                if pos >= start + len(bases):
+                    start = pos
+                    bases = fasta.fetch(names[chrom], pos, pos + 1000000).upper()
+                ref = bases[pos - start]
+                if ref not in "ACGT":
+                    continue
+                molecules = set()
+                support: dict[str, Counter[str]] = defaultdict(Counter)
+                for pr in col.pileups:
+                    r = pr.alignment
+                    if not usable_alignment(r) or pr.query_position is None or not r.has_tag("CB"):
+                        continue
+                    cell = r.get_tag("CB")
+                    if cell not in cells or not r.query_sequence:
+                        continue
+                    if deduplicate_umis and r.has_tag("UB"):
+                        molecule = (cell, r.get_tag("UB"))
+                        if molecule in molecules:
+                            continue
+                        molecules.add(molecule)
+                    base = r.query_sequence[pr.query_position]
+                    if base in "ACGT":
+                        support[cell][base] += 1
+                if len(support) < 6:
+                    continue
+                for alt in "ACGT":
+                    if alt == ref:
+                        continue
+                    n = sum(
+                        counts[alt] >= min_alt and counts[alt] >= min_vaf * counts.total()
+                        for counts in support.values()
+                    )
+                    if not 3 <= n <= len(support) - 3:
+                        continue
+                    key = f"{chrom}:{pos + 1}:{ref}:{alt}"
+                    for cell, counts in support.items():
+                        results[cell][key] = (counts.total(), counts[alt])
+    return dict(results)
+
+
+def germline_evidence(
+    bins: Sequence[DepthBin],
+    path: str | Path,
+    normal: str | Path,
+    tumor: str | Path,
+    rna: str | Path | None = None,
+    *,
+    reference_filename: str | Path | None = None,
+    max_sites: int = 20000,
+) -> tuple[tuple[DepthBin, ...], dict[str, Any]]:
+    """Use supplied biallelic germline sites for observed BAF and opposite-homozygote checks."""
+    from bisect import bisect_right
+
+    # Sample positions without holding millions of genotypes in memory or
+    # requiring a sample selector for a multisample germline sites resource.
+    rng = random.Random(0)
+    if max_sites < 1:
+        raise ValueError("Expected a positive germline site budget")
+    # Reservoir-sample groups of adjacent sites. This shares seeks and
+    # preserves local heterozygote density for within-bin BAF medians.
+    batch_size = min(8, max_sites)
+    batches: list[list[Variant]] = []
+    current: list[Variant] = []
+    seen = 0
+    header = False
+    with open_text(path) as f:
+        for line in f:
+            if line.startswith("#CHROM"):
+                header = True
+            if line.startswith("#") or not line.strip():
+                continue
+            if not header:
+                raise ValueError(f"Missing #CHROM header in {path}")
+            c, pos, _, ref, alt, _, filt, _ = line.split("\t", 7)
+            ref, alt = ref.upper(), alt.upper()
+            if filt not in ("PASS", ".") or len(ref) != 1 or len(alt) != 1:
+                continue
+            if ref not in "ACGT" or alt not in "ACGT" or ref == alt or canonical_chrom(c) not in AUTOSOMES | {"chrX"}:
+                continue
+            current.append(Variant(c, int(pos), ref, alt))
+            if len(current) == batch_size:
+                seen += 1
+                budget = (max_sites + batch_size - 1) // batch_size
+                index = seen - 1 if seen <= budget else rng.randrange(seen)
+                if index == len(batches):
+                    batches.append(current)
+                elif index < len(batches):
+                    batches[index] = current
+                current = []
+    if not header:
+        raise ValueError(f"Missing #CHROM header in {path}")
+    sites = list(itertools.chain.from_iterable(batches))
+    sites = (sites + current)[:max_sites]
+    sites.sort(key=lambda v: (v.chrom, v.pos))
+    n = pileup_counts(normal, sites, reference_filename=reference_filename).get("bulk", {})
+    t = pileup_counts(tumor, sites, reference_filename=reference_filename).get("bulk", {})
+    r = pileup_counts(rna, sites, reference_filename=reference_filename).get("bulk", {}) if rna else {}
+    stats = {}
+    for name, obs in (("tumor", t), ("rna", r)):
+        if not obs:
+            continue
+        opposite = 0
+        tested = 0
+        for key, (d, a) in obs.items():
+            nd, na = n.get(key, (0, 0))
+            if min(d, nd) < 12 or 0.05 < na / nd < 0.95:
+                continue
+            tested += 1
+            opposite += int(abs(a / d - na / nd) >= 0.90)
+        stats[name] = {"normal_homozygotes": tested, "opposite": opposite}
+    groups: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    for i, b in enumerate(bins):
+        groups[canonical_chrom(b.chrom)].append((b.start, b.end, i))
+    for group in groups.values():
+        group.sort()
+    baf: dict[int, list[float]] = defaultdict(list)
+    for site in sites:
+        nd, na = n.get(site.mutation_id, (0, 0))
+        d, a = t.get(site.mutation_id, (0, 0))
+        if min(d, nd) < 15 or not 0.3 <= na / nd <= 0.7:
+            continue
+        segments = groups.get(site.chrom, [])
+        index = bisect_right(segments, site.pos - 1, key=lambda x: x[0]) - 1
+        if index >= 0 and site.pos <= segments[index][1]:
+            baf[segments[index][2]].append(min(a, d - a) / d)
+    stats["n_hets"] = sum(len(v) for v in baf.values())
+    return tuple(
+        replace(b, minor_baf=float(np.median(baf[i])), n_het_snps=len(baf[i]))
+        if len(baf[i]) >= 3 and b.minor_baf is None
+        else b
+        for i, b in enumerate(bins)
+    ), stats

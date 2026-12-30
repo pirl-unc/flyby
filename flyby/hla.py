@@ -8,11 +8,11 @@ APM / checkpoint / IFN-gamma / immune-escape gene sets.
 
 from __future__ import annotations
 
-import gzip
 import importlib
 import json
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +20,11 @@ import datacache
 import mhcgnomes
 import numpy as np
 
-from .cn import canonical_chrom, lookup_segment, resolve_array_backend
+from .cn import lookup_segment, resolve_array_backend
+from .common import MAX_NORMAL_VAF, alignment, validate_build
+from .loci import GeneIntervals, gene_loci
 from .models import AnnotatedSv, CopyNumberResult, HlaAlleleCall, HlaImmuneResult, ImmuneGeneDisruption
-from .sv import GRCH37_IMMUNE_LOCI, GRCH38_IMMUNE_LOCI
+from .variants import TRUNCATING, Variant, read_variants, variants_by_gene
 
 IMGT_HLA_RELEASE = "3650"
 IMGT_HLA_NUC_URL = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{IMGT_HLA_RELEASE}/fasta/hla_nuc.fasta"
@@ -44,6 +46,7 @@ _BASE_TO_2BIT: dict[int, int] = {
 _COMPILED_KMER_KERNEL: dict[str, Any] = {}
 
 
+@lru_cache(maxsize=32768)
 def normalize_allele(allele: str) -> tuple[str, str]:
     """Normalize an MHC allele name via ``mhcgnomes`` to ``(two_field_allele, gene_name)``."""
     parsed = mhcgnomes.parse(allele, raise_on_error=False)
@@ -55,53 +58,41 @@ def normalize_allele(allele: str) -> tuple[str, str]:
     return parsed.to_string(), gene_str
 
 
-def fetch_imgt_hla_fasta(release: str = IMGT_HLA_RELEASE) -> Path:
-    """Download and cache IPD-IMGT/HLA ``hla_nuc.fasta`` via ``datacache``."""
-    url = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{release}/fasta/hla_nuc.fasta"
-    filename = f"imgt_hla_{release}_hla_nuc.fasta"
-    return Path(datacache.fetch_file(url, filename=filename, subdir="ponder"))
+def fetch_imgt_hla_fasta(release: str = IMGT_HLA_RELEASE, *, genomic: bool = False) -> Path:
+    """Download and cache the genomic or spliced IPD-IMGT/HLA reference via ``datacache``."""
+    kind = "gen" if genomic else "nuc"
+    url = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{release}/fasta/hla_{kind}.fasta"
+    filename = f"imgt_hla_{release}_hla_{kind}.fasta"
+    return Path(datacache.fetch_file(url, filename=filename, subdir="flyby"))
 
 
-def load_imgt_allele_sequences(
-    fasta_path: str | Path,
-    typed_alleles: Sequence[str],
-) -> dict[str, str]:
-    """Extract reference coding sequences from an IPD-IMGT/HLA FASTA for ``typed_alleles``."""
-    targets: dict[str, str] = {}
-    for raw in typed_alleles:
-        canon, _ = normalize_allele(raw)
-        targets[canon] = raw
+_BASE_LOOKUP = np.array([_BASE_TO_2BIT.get(i, 4) for i in range(256)], dtype=np.uint8)
 
-    seqs: dict[str, list[str]] = {}
-    active_key: str | None = None
-    path = Path(fasta_path)
-    opener = gzip.open if path.suffix == ".gz" else open
 
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith(">"):
-                active_key = None
-                parts = line[1:].strip().split()
-                if len(parts) >= 2:
-                    cand = parts[1]
-                    parsed = mhcgnomes.parse(cand, raise_on_error=False)
-                    if isinstance(parsed, mhcgnomes.Allele):
-                        if len(parsed.allele_fields) > 2:
-                            parsed = parsed.restrict_allele_fields(2)
-                        canon = parsed.to_string()
-                        if canon in targets and canon not in seqs:
-                            active_key = canon
-                            seqs[canon] = []
-            elif active_key is not None:
-                seqs[active_key].append(line.strip().upper())
-
-    return {k: "".join(chunks) for k, chunks in seqs.items() if chunks}
+def _array_kmers(seq: str, k: int) -> list[int]:
+    """Build all k-mers by doubling adjacent blocks, excluding ambiguous bases."""
+    bases = _BASE_LOOKUP[np.frombuffer(seq.encode("ascii", "replace"), dtype=np.uint8)]
+    valid = bases < 4
+    forward = bases.astype(np.uint64)
+    reverse = 3 - (forward & 3)
+    size = 1
+    while size < k:
+        # A suffix of the second block fills the last partial doubling.
+        step = min(size, k - size)
+        mask = (1 << (2 * step)) - 1
+        forward = (forward[:-step] << (2 * step)) | (forward[step:] & mask)
+        reverse = (reverse[step:] << (2 * step)) | (reverse[:-step] & mask)
+        valid = valid[:-step] & valid[step:]
+        size += step
+    return np.minimum(forward, reverse)[valid].tolist()
 
 
 def encode_kmers_2bit(seq: str, k: int = 21) -> list[int]:
     """Encode all valid canonical (min(fwd, revcomp)) k-mers of ``seq`` as 64-bit unsigned ints."""
     if not (1 <= k <= 31) or len(seq) < k:
         return []
+    if len(seq) >= 512:
+        return _array_kmers(seq, k)
     mask = (1 << (2 * k)) - 1
     shift = 2 * (k - 1)
     fwd = 0
@@ -181,6 +172,7 @@ def count_allele_reads_from_sequences(
     *,
     k: int = 21,
     min_hits_per_read: int = 1,
+    on_assignment: Callable[[int, str], None] | None = None,
     backend: str = "auto",
 ) -> tuple[dict[str, int], str]:
     """Assign DNA or RNA read sequences to MHC alleles via discriminating 21-mer voting.
@@ -197,77 +189,108 @@ def count_allele_reads_from_sequences(
     use_parakeet = resolved.startswith("parakeet:") and len(keys) > 0
     sub_backend = resolved.split(":", 1)[1] if use_parakeet else ""
 
-    read_offsets: list[int] = [0]
-    all_kmers: list[int] = []
-    for seq in sequences:
-        kmers = encode_kmers_2bit(seq, k=k)
-        all_kmers.extend(kmers)
-        read_offsets.append(len(all_kmers))
-
-    if not all_kmers:
-        return counts, resolved if use_parakeet else "python"
-
     if use_parakeet:
         par = importlib.import_module("parakeet")
-        # Avoid uint64 sentinel collision with empty_key=0 by shifting keys by +1.
-        shifted_keys = keys + np.uint64(1)
-        query = np.asarray(all_kmers, dtype=np.uint64) + np.uint64(1)
-        table = par.FrozenHashTable.from_items(shifted_keys, vals, empty_key=0)
+        table = par.FrozenHashTable.from_items(keys + np.uint64(1), vals, empty_key=0)
         kernel = compile_kmer_lookup(sub_backend)
-        hits = np.asarray(kernel(table, query), dtype=np.int32)
-        backend_used = resolved
+
+        def lookup(batch: list[int]) -> np.ndarray:
+            return np.asarray(kernel(table, np.asarray(batch, dtype=np.uint64) + np.uint64(1)), dtype=np.int32)
     else:
-        lut = {int(k_i): int(v_i) for k_i, v_i in zip(keys.tolist(), vals.tolist(), strict=True)}
-        hits = np.asarray([lut.get(code, -1) for code in all_kmers], dtype=np.int32)
-        backend_used = "python"
+        lut = dict(zip(keys.tolist(), vals.tolist(), strict=True))
 
-    n_alleles = len(ordered)
-    for r_i in range(len(read_offsets) - 1):
-        lo, hi = read_offsets[r_i], read_offsets[r_i + 1]
-        if hi <= lo:
-            continue
-        read_hits = hits[lo:hi]
-        valid = read_hits[read_hits >= 0]
-        if valid.size == 0:
-            continue
-        tallies = np.bincount(valid, minlength=n_alleles)
-        best_idx = int(np.argmax(tallies))
-        best_cnt = int(tallies[best_idx])
-        if best_cnt < min_hits_per_read:
-            continue
-        # Only count unambiguously assigned reads (strict winner).
-        if int(np.sum(tallies == best_cnt)) == 1:
-            counts[ordered[best_idx]] += 1
+        def lookup(batch: list[int]) -> np.ndarray:
+            return np.fromiter((lut.get(code, -1) for code in batch), dtype=np.int32)
 
-    return counts, backend_used
+    processed = 0
+
+    def accumulate(batch: list[int], offsets: list[int]) -> None:
+        if not batch:
+            return
+        hits = lookup(batch)
+        for i, end in enumerate(offsets[1:]):
+            subset = hits[offsets[i] : end]
+            valid = subset[subset >= 0]
+            if valid.size:
+                ids, votes = np.unique(valid, return_counts=True)
+                top = int(np.argmax(votes))
+                if votes[top] >= min_hits_per_read and np.count_nonzero(votes == votes[top]) == 1:
+                    allele = ordered[int(ids[top])]
+                    counts[allele] += 1
+                    if on_assignment:
+                        on_assignment(processed + i, allele)
+
+    offsets = [0]
+    batch: list[int] = []
+    for seq in sequences:
+        batch.extend(encode_kmers_2bit(seq, k))
+        offsets.append(len(batch))
+        if len(batch) >= 131072 or len(offsets) > 4096:
+            accumulate(batch, offsets)
+            processed += len(offsets) - 1
+            batch, offsets = [], [0]
+    accumulate(batch, offsets)
+    return counts, resolved if use_parakeet else "python"
 
 
-def iter_bam_region_sequences(bam_path: str | Path, region: str) -> Iterable[str]:
-    """Stream primary read sequences overlapping ``region`` via ``pysam`` or ``samtools view``."""
+def alignment_regions(names: Sequence[str], region: str) -> list[str]:
+    """Resolve primary names and MHC alternate haplotypes without guessing ALT offsets."""
+    name, _, interval = region.partition(":")
+    alt = name[3:] if name.startswith("chr") else "chr" + name
+    primary = next((n for n in (name, alt) if n in names), None)
+    regions = [primary + ":" + interval if interval else primary] if primary else []
+    if name in ("chr6", "6"):
+        regions.extend(n for n in names if n.removeprefix("chr").startswith(("6_GL", "6_KI")) and n.endswith("_alt"))
+    return regions
+
+
+def iter_bam_region_sequences(
+    bam_path: str | Path, region: str, *, reference_filename: str | Path | None = None
+) -> Iterable[str]:
+    """Stream primary read sequences overlapping region via pysam or samtools."""
     try:
-        pysam = importlib.import_module("pysam")
+        bam = alignment(bam_path, reference_filename)
     except ImportError:
-        pysam = None
-
-    if pysam is not None:
-        with pysam.AlignmentFile(str(bam_path), "rb") as bam:
-            for read in bam.fetch(region=region):
-                if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_duplicate:
-                    continue
-                if read.query_sequence:
-                    yield read.query_sequence
+        opts = ["-T", str(reference_filename)] if reference_filename else []
+        header = subprocess.run(
+            ["samtools", "view", "-H", *opts, str(bam_path)], check=True, capture_output=True, text=True
+        )
+        names = [
+            x[3:]
+            for line in header.stdout.splitlines()
+            if line.startswith("@SQ")
+            for x in line.split()
+            if x.startswith("SN:")
+        ]
+        for reg in alignment_regions(names, region):
+            proc = subprocess.run(
+                ["samtools", "view", "-F", "3844", *opts, str(bam_path), reg],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            for line in proc.stdout.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 10 and cols[9] != "*":
+                    yield cols[9]
         return
+    with bam:
+        for reg in alignment_regions(bam.references, region):
+            for read in bam.fetch(region=reg):
+                if not read.flag & 0xF04 and read.query_sequence:
+                    yield read.query_sequence
 
-    proc = subprocess.run(
-        ["samtools", "view", "-F", "3844", str(bam_path), region],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    for line in proc.stdout.splitlines():
-        cols = line.split("\t")
-        if len(cols) >= 10 and cols[9] != "*":
-            yield cols[9]
+
+def hla_region(gene: str, genome_build: str, gene_intervals: GeneIntervals | None = None) -> str:
+    """Use a gene-specific lookup with flanks for each typed locus."""
+    loci = gene_loci(genome_build, gene_intervals)
+    if gene.upper() in loci:
+        chrom, start, end = loci[gene.upper()]
+        return f"{chrom}:{max(1, start - 2000)}-{end + 2000}"
+    if gene and not gene.startswith("HLA-"):
+        raise ValueError(f"Provide a gene BED interval for {gene}")
+    chrom, start, end = GRCH38_MHC_REGION if genome_build == "GRCh38" else GRCH37_MHC_REGION
+    return f"{chrom}:{start}-{end}"
 
 
 def count_allele_reads_from_bam(
@@ -276,14 +299,26 @@ def count_allele_reads_from_bam(
     *,
     genome_build: str = "GRCh38",
     region: str | None = None,
+    gene_intervals: GeneIntervals | None = None,
+    reference_filename: str | Path | None = None,
     k: int = 21,
     backend: str = "auto",
 ) -> tuple[dict[str, int], str]:
     """Count discriminating 21-mer MHC allele reads directly from a DNA or RNA BAM."""
+    validate_build(genome_build)
+    genes = {normalize_allele(a)[1] for a in allele_sequences}
     if region is None:
-        chrom, start, end = GRCH38_MHC_REGION if genome_build.upper().startswith("GRCH38") else GRCH37_MHC_REGION
-        region = f"{chrom}:{start}-{end}"
-    seqs = iter_bam_region_sequences(bam_path, region)
+        counts: dict[str, int] = {}
+        used = "python"
+        for gene in sorted(genes):
+            refs = {a: s for a, s in allele_sequences.items() if normalize_allele(a)[1] == gene}
+            seqs = iter_bam_region_sequences(
+                bam_path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename
+            )
+            subcounts, used = count_allele_reads_from_sequences(seqs, refs, k=k, backend=backend)
+            counts.update(subcounts)
+        return counts, used
+    seqs = iter_bam_region_sequences(bam_path, region, reference_filename=reference_filename)
     return count_allele_reads_from_sequences(seqs, allele_sequences, k=k, backend=backend)
 
 
@@ -302,7 +337,7 @@ def curated_immune_escape_genes() -> dict[str, str]:
         for pg_cat, label in category_order:
             for sym in sorted(pg.gene_set_symbols(pg_cat)):
                 mapping.setdefault(str(sym).upper(), label)
-    except Exception:
+    except ImportError:
         fallback = {
             "HLA-A": "mhc1_apm",
             "HLA-B": "mhc1_apm",
@@ -338,45 +373,11 @@ def curated_immune_escape_genes() -> dict[str, str]:
     return mapping
 
 
-def extract_somatic_variants_in_loci(
-    somatic_vcf: str | Path | None,
-    loci: Mapping[str, tuple[str, int, int]],
-) -> dict[str, list[str]]:
-    """Collect PASS somatic SNV/indel descriptions intersecting each curated locus."""
-    hits: dict[str, list[str]] = {}
-    if somatic_vcf is None or not Path(somatic_vcf).is_file():
-        return hits
-    path = Path(somatic_vcf)
-    opener = gzip.open if path.suffix == ".gz" else open
-    by_chrom: dict[str, list[tuple[str, int, int]]] = {}
-    for gene, (c, s, e) in loci.items():
-        by_chrom.setdefault(canonical_chrom(c), []).append((gene, s, e))
-
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith("#"):
-                continue
-            cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 7:
-                continue
-            chrom = canonical_chrom(cols[0])
-            regions = by_chrom.get(chrom)
-            if not regions:
-                continue
-            filt = cols[6]
-            if filt not in ("PASS", "."):
-                continue
-            pos = int(cols[1])
-            ref, alt = cols[3], cols[4].split(",", 1)[0]
-            for gene, gs, ge in regions:
-                if gs <= pos <= ge:
-                    hits.setdefault(gene, []).append(f"{chrom}:{pos}:{ref}>{alt}")
-    return hits
-
-
 def profile_hla(
-    typed_alleles: Sequence[str],
+    typed_alleles: Sequence[str] = (),
     *,
+    variants: Sequence[Variant] | None = None,
+    inferred: bool = False,
     cn_result: CopyNumberResult | None = None,
     dna_counts: Mapping[str, int] | None = None,
     normal_dna_counts: Mapping[str, int] | None = None,
@@ -385,6 +386,9 @@ def profile_hla(
     annotated_svs: Sequence[AnnotatedSv] = (),
     gene_tpm: Mapping[str, float] | None = None,
     genome_build: str = "GRCh38",
+    gene_intervals: GeneIntervals | None = None,
+    purity: float | None = None,
+    min_allele_reads: int = 20,
     loh_dna_fraction_threshold: float = 0.18,
     silenced_rna_fraction_threshold: float = 0.08,
     silenced_tpm_threshold: float = 1.0,
@@ -397,18 +401,29 @@ def profile_hla(
     somatic HLA/APM SNVs/indels, and focal HLA/immune-locus SVs. Never fabricates
     ``intact`` calls for heterozygous alleles lacking allelic read support.
     """
-    loci = GRCH38_IMMUNE_LOCI if genome_build.upper().startswith("GRCH38") else GRCH37_IMMUNE_LOCI
+    loci = gene_loci(genome_build, gene_intervals)
     mhc_c, mhc_s, mhc_e = GRCH38_MHC_REGION if genome_build.upper().startswith("GRCH38") else GRCH37_MHC_REGION
     segments = cn_result.segments if cn_result is not None else ()
-    purity = cn_result.purity if cn_result is not None else 1.0
+    if purity is None and cn_result and cn_result.purity_identifiable:
+        purity = cn_result.purity
+    if purity is not None and not 0 < purity <= 1:
+        raise ValueError("Purity must be in (0, 1]")
 
     mhc_seg = lookup_segment(segments, mhc_c, mhc_s, mhc_e) if segments else None
     chr6p_loh = bool(mhc_seg.loh) if mhc_seg is not None else False
     chr6p_baf = mhc_seg.minor_baf if mhc_seg is not None else None
 
-    somatic_by_gene = extract_somatic_variants_in_loci(somatic_vcf, loci)
+    if variants is None:
+        variants = tuple(read_variants(somatic_vcf)) if somatic_vcf is not None else ()
+    somatic_by_gene = variants_by_gene(variants, genome_build, gene_intervals)
+    normal_supported = {v.mutation_id for v in variants if (v.normal_vaf or 0) >= MAX_NORMAL_VAF}
+    transcribed = {v.mutation_id for v in variants if (v.rna_alt or 0) >= 2}
+    if any(n < 0 for counts in (dna_counts, normal_dna_counts, rna_counts) for n in (counts or {}).values()):
+        raise ValueError("Allele counts must be nonnegative")
     svs_by_gene: dict[str, list[AnnotatedSv]] = {}
     for asv in annotated_svs:
+        if (asv.event.normal_vaf or 0) >= MAX_NORMAL_VAF:
+            continue
         for gene in asv.affected_genes:
             svs_by_gene.setdefault(gene, []).append(asv)
 
@@ -427,7 +442,7 @@ def profile_hla(
         norm_rna[canon] = norm_rna.get(canon, 0) + int(cnt)
 
     by_gene: dict[str, list[str]] = {}
-    for raw_a in typed_alleles:
+    for raw_a in typed_alleles or sorted(set(norm_dna) | set(norm_n_dna) | set(norm_rna)):
         canon, gene = normalize_allele(raw_a)
         by_gene.setdefault(gene, []).append(canon)
 
@@ -436,10 +451,28 @@ def profile_hla(
         unique_alleles = list(dict.fromkeys(alleles))
         is_het = len(unique_alleles) >= 2
         g_reg = loci.get(gene)
-        g_seg = lookup_segment(segments, *g_reg) if (segments and g_reg) else mhc_seg
+        g_seg = lookup_segment(segments, g_reg[0], g_reg[1] - 1, g_reg[2]) if (segments and g_reg) else None
         g_cn_tot = g_seg.cn_total if g_seg is not None else None
         g_cn_min = g_seg.cn_minor if g_seg is not None else None
-        g_muts = tuple(somatic_by_gene.get(gene, ()))
+        g_muts = tuple(
+            mid
+            for mid, effects in somatic_by_gene.get(gene, {}).items()
+            if mid not in normal_supported
+            and (
+                effects
+                & (
+                    TRUNCATING
+                    | {
+                        "missense_variant",
+                        "missense_mutation",
+                        "inframe_insertion",
+                        "inframe_deletion",
+                        "protein_altering_variant",
+                        "coding_sequence_variant",
+                    }
+                )
+            )
+        )
         g_svs = tuple(f"{s.event.svtype}:{s.event.sv_id}" for s in svs_by_gene.get(gene, ()))
         g_tpm = tpm_upper.get(gene.upper())
 
@@ -447,21 +480,30 @@ def profile_hla(
         n_dna_tot = sum(norm_n_dna.get(a, 0) for a in unique_alleles)
         rna_tot = sum(norm_rna.get(a, 0) for a in unique_alleles)
 
+        paired_dna = is_het and all(x in norm_dna for x in unique_alleles)
+        paired_normal = is_het and all(x in norm_n_dna for x in unique_alleles)
+        paired_rna = is_het and all(x in norm_rna for x in unique_alleles)
         for a in unique_alleles:
             d_cnt = norm_dna.get(a, 0)
             nd_cnt = norm_n_dna.get(a, 0)
             r_cnt = norm_rna.get(a, 0)
-            d_frac = (d_cnt / dna_tot) if dna_tot > 0 else None
-            nd_frac = (nd_cnt / n_dna_tot) if n_dna_tot > 0 else None
-            r_frac = (r_cnt / rna_tot) if rna_tot > 0 else None
+            d_frac = (d_cnt / dna_tot) if paired_dna and dna_tot > 0 else None
+            nd_frac = (nd_cnt / n_dna_tot) if paired_normal and n_dna_tot > 0 else None
+            r_frac = (r_cnt / rna_tot) if paired_rna and rna_tot > 0 else None
 
             # Normalize tumor DNA allelic fraction against matched-normal baseline if available.
             adj_d_frac = d_frac
-            if d_frac is not None and nd_frac is not None and nd_frac > 0.05:
-                adj_d_frac = d_frac / (2.0 * nd_frac)
+            if d_frac is not None and nd_frac is not None and n_dna_tot >= min_allele_reads and 0.05 < nd_frac < 0.95:
+                adj_d_frac = d_frac * (1 - nd_frac) / (d_frac * (1 - nd_frac) + (1 - d_frac) * nd_frac)
 
             allele_cn: float | None = None
-            if adj_d_frac is not None and g_cn_tot is not None:
+            if (
+                is_het
+                and dna_tot >= min_allele_reads
+                and adj_d_frac is not None
+                and g_cn_tot is not None
+                and purity is not None
+            ):
                 allele_cn = max(
                     0.0, (adj_d_frac * (2.0 * (1.0 - purity) + purity * g_cn_tot) - (1.0 - purity)) / max(purity, 1e-4)
                 )
@@ -469,65 +511,74 @@ def profile_hla(
             status = "intact"
             note_parts: list[str] = []
 
-            if g_svs:
-                status = "sv_disrupted_dna"
-                note_parts.append(f"disrupting_svs={','.join(g_svs)}")
-            elif not is_het and g_seg is not None and g_seg.cn_total == 0:
+            dna_ok = dna_tot >= min_allele_reads and all(x in norm_dna for x in unique_alleles)
+            rna_ok = rna_tot >= min_allele_reads and all(x in norm_rna for x in unique_alleles)
+            if inferred:
+                note_parts.append("provisional_reference_match")
+            if g_svs or g_muts:
+                note_parts.append("unphased_locus_event")
+            if inferred:
+                status = "unassessed"
+            elif g_cn_tot == 0:
                 status = "lost_dna"
                 note_parts.append("homozygous_deletion")
             elif (
                 is_het
+                and dna_ok
                 and adj_d_frac is not None
                 and (
                     (allele_cn is not None and allele_cn < 0.45)
-                    or (chr6p_loh and adj_d_frac < 0.25)
+                    or (g_seg and g_seg.loh and adj_d_frac < 0.25)
                     or adj_d_frac < loh_dna_fraction_threshold
                 )
             ):
                 status = "lost_dna"
-                note_parts.append(f"dna_frac={adj_d_frac:.3f}")
-            elif g_muts:
-                status = "mutated_dna"
-                note_parts.append(f"somatic={','.join(g_muts)}")
-            elif (is_het and r_frac is not None and r_frac < silenced_rna_fraction_threshold) or (
-                g_tpm is not None and g_tpm < silenced_tpm_threshold
-            ):
+                note_parts.append("allelic_imbalance")
+            elif is_het and rna_ok and r_frac is not None and r_frac < silenced_rna_fraction_threshold:
                 status = "silenced_rna"
-                note_parts.append(f"rna_frac={r_frac:.3f}" if r_frac is not None else f"tpm={g_tpm:.2f}")
-            elif is_het and d_frac is None and r_frac is None:
+                note_parts.append("relative_rna_depletion")
+            elif not dna_ok and not rna_ok:
                 status = "unassessed"
-                note_parts.append("no_allele_specific_dna_or_rna_counts")
-            elif not is_het and g_seg is None and d_frac is None:
+                note_parts.append("insufficient_allelic_support")
+            elif g_svs or g_muts:
                 status = "unassessed"
-                note_parts.append("no_cn_or_dna_counts")
-            else:
-                if d_frac is not None:
-                    note_parts.append(f"dna_frac={d_frac:.3f}")
-                if r_frac is not None:
-                    note_parts.append(f"rna_frac={r_frac:.3f}")
-
+            elif g_tpm is not None and g_tpm < silenced_tpm_threshold:
+                status = "unassessed"
+                note_parts.append("low_bulk_expression")
+            if d_frac is not None:
+                note_parts.append(f"dna_frac={d_frac:.3f}")
+            if r_frac is not None:
+                note_parts.append(f"rna_frac={r_frac:.3f}")
             allele_calls.append(
                 HlaAlleleCall(
                     allele=a,
                     gene=gene,
                     status=status,
-                    dna_reads=d_cnt,
-                    normal_dna_reads=nd_cnt,
-                    rna_reads=r_cnt,
-                    chr6p_cn_total=g_cn_tot,
-                    chr6p_cn_minor=g_cn_min,
+                    dna_reads=norm_dna.get(a),
+                    normal_dna_reads=norm_n_dna.get(a),
+                    rna_reads=norm_rna.get(a),
+                    locus_cn_total=g_cn_tot,
+                    locus_cn_minor=g_cn_min,
                     somatic_variants=g_muts,
                     disrupting_svs=g_svs,
-                    evidence_note="; ".join(note_parts),
+                    evidence_note=", ".join(note_parts),
+                    inferred=inferred,
+                    dna_fraction=d_frac,
+                    rna_fraction=r_frac,
+                    normal_fraction=nd_frac,
+                    allele_copy_number=round(allele_cn, 3) if allele_cn is not None and dna_ok else None,
                 )
             )
 
     # Build unified immune-escape / APM / checkpoint / immune-exclusion disruption table.
-    curated = curated_immune_escape_genes()
+    curated = dict(curated_immune_escape_genes())
+    for name in gene_intervals or {}:
+        curated.setdefault(name.upper(), "custom")
     immune_rows: list[ImmuneGeneDisruption] = []
+    observed = sorted(tpm_upper[g] for g in curated if g in tpm_upper)
     for gene, category in sorted(curated.items()):
         coord = loci.get(gene)
-        seg = lookup_segment(segments, *coord) if (segments and coord) else None
+        seg = lookup_segment(segments, coord[0], coord[1] - 1, coord[2]) if (segments and coord) else None
         muts = tuple(somatic_by_gene.get(gene, ()))
         svs = tuple(f"{s.event.svtype}:{s.event.sv_id}" for s in svs_by_gene.get(gene, ()))
         tpm = tpm_upper.get(gene)
@@ -535,7 +586,24 @@ def profile_hla(
         homdel = bool(seg is not None and seg.cn_total == 0)
         loh = bool(seg is not None and seg.loh)
         focal_del_sv = any(s.event.svtype == "DEL" for s in svs_by_gene.get(gene, ()))
-        disrupted = bool(homdel or muts or svs or (tpm is not None and tpm < 1.0 and category == "mhc1_apm"))
+        lof = tuple(
+            mid
+            for mid, effects in somatic_by_gene.get(gene, {}).items()
+            if effects & TRUNCATING and mid not in normal_supported
+        )
+        disrupted = bool(homdel or lof or focal_del_sv)
+        rank = round(sum(x <= tpm for x in observed) / len(observed), 4) if tpm is not None and observed else None
+        expression = "unassessed"
+        if tpm is not None:
+            expression = "undetected" if tpm == 0 else "low" if tpm < silenced_tpm_threshold else "detected"
+            if (
+                len(observed) >= 5
+                and rank is not None
+                and rank >= 0.9
+                and tpm > observed[len(observed) // 2]
+                and tpm >= silenced_tpm_threshold
+            ):
+                expression = "high_in_panel"
 
         summary_bits: list[str] = []
         if homdel:
@@ -543,11 +611,15 @@ def profile_hla(
         elif loh:
             summary_bits.append(f"LOH({seg.cn_major}+{seg.cn_minor})" if seg else "LOH")
         if focal_del_sv and loh:
-            summary_bits.append("biallelic_focal_sv_in_loh")
+            summary_bits.append("deletion_in_loh_phase_unknown")
         elif svs:
             summary_bits.append(f"sv={','.join(svs)}")
+        if lof:
+            summary_bits.append("predicted_loss_of_function")
         if muts:
-            summary_bits.append(f"somatic={','.join(muts)}")
+            summary_bits.append(f"variants={','.join(muts)}")
+        if set(muts) & normal_supported:
+            summary_bits.append("normal_support")
         if tpm is not None:
             summary_bits.append(f"tpm={tpm:.1f}")
 
@@ -563,8 +635,12 @@ def profile_hla(
                 somatic_variants=muts,
                 disrupting_svs=svs,
                 rna_tpm=round(tpm, 3) if tpm is not None else None,
-                disrupted=disrupted,
-                summary="; ".join(summary_bits) if summary_bits else "intact",
+                potential_disruption=disrupted,
+                potential_loss_of_function=lof,
+                expressed_variants=tuple(m for m in muts if m in transcribed),
+                relative_expression=rank,
+                expression=expression,
+                summary=", ".join(summary_bits) if summary_bits else ("copy_number_only" if seg else "unassessed"),
             )
         )
 

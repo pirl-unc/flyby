@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ponder import (
+from flyby import (
     CopyNumberResult,
     CopyNumberSegment,
     SvEvent,
@@ -132,7 +132,7 @@ def test_sv_cn_reconciliation_catches_focal_pten_del_in_loh_and_hla_sv(tmp_path:
     assert "HLA-B" in hla_sv.affected_genes
     assert hla_sv.immune_impact == "hla_locus_disruption:HLA-B"
 
-    # Now integrate into profile_hla: HLA-B gets sv_disrupted_dna, PTEN gets biallelic_focal_sv_in_loh,
+    # Now integrate into profile_hla: HLA-B has an unphased SV, PTEN gets deletion_in_loh_phase_unknown,
     # and heterozygous HLA-C without DNA/RNA counts stays strictly 'unassessed'.
     hla_res = profile_hla(
         ["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06"],
@@ -145,14 +145,15 @@ def test_sv_cn_reconciliation_catches_focal_pten_del_in_loh_and_hla_sv(tmp_path:
 
     by_allele = {a.allele: a for a in hla_res.alleles}
     assert by_allele["HLA-A*01:01"].status == "intact"
-    assert by_allele["HLA-B*08:01"].status == "sv_disrupted_dna"
+    assert by_allele["HLA-B*08:01"].status == "unassessed"
+    assert by_allele["HLA-B*08:01"].disrupting_svs == ("DEL:HLAB_DEL",)
     assert by_allele["HLA-C*03:04"].status == "unassessed"
     assert by_allele["HLA-C*07:06"].status == "unassessed"
 
     by_gene = {g.gene: g for g in hla_res.immune_genes}
     assert "B2M" in curated_immune_escape_genes()
     assert by_gene["PTEN"].disrupted is True
-    assert "biallelic_focal_sv_in_loh" in by_gene["PTEN"].summary
+    assert "deletion_in_loh_phase_unknown" in by_gene["PTEN"].summary
     assert by_gene["B2M"].loh is True
 
 

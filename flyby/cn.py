@@ -1,7 +1,7 @@
 """Genome-wide and locus copy-number, purity, ploidy, WGD, and sex-karyotype inference.
 
-Supports Step 1 fast DNA-only profiling (depth + germline het-SNP BAF) and Step 2
-joint somatic integration (anchoring purity/ploidy against somatic SNV VAF peaks,
+Supports DNA-only profiling (depth + germline het-SNP BAF) and joint
+somatic integration (anchoring purity/ploidy against somatic SNV VAF peaks,
 optional RNA purity priors, and SV breakpoint segmentation hints). Handles male
 hemizygous non-PAR ``chrX``/``chrY`` without spurious BAF fragmentation and scales
 GRCh38/GRCh37 ``PAR1``/``PAR2`` intervals as diploid.
@@ -9,20 +9,23 @@ GRCh38/GRCh37 ``PAR1``/``PAR2`` intervals as diploid.
 
 from __future__ import annotations
 
-import gzip
 import importlib
 import itertools
 import json
 import math
 import statistics
 import time
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .models import CopyNumberResult, CopyNumberSegment, DepthBin, RnaContextResult
+from .common import MAX_NORMAL_VAF, open_text, validate_build
+from .common import canonical_chrom as canonical_chrom
+from .models import CopyNumberResult, CopyNumberSegment, DepthBin
 
 # 0-based half-open pseudoautosomal regions (PAR1 / PAR2) on GRCh38 and GRCh37.
 GRCH38_PAR_REGIONS: dict[str, tuple[tuple[int, int], ...]] = {
@@ -41,27 +44,10 @@ NUCLEAR_CHROMS: frozenset[str] = AUTOSOMES | frozenset({"chrX", "chrY"})
 _COMPILED_CN_KERNELS: dict[tuple[str, str], Any] = {}
 
 
-def canonical_chrom(chrom: str) -> str:
-    """Normalize contig names to ``chr1..chr22``, ``chrX``, ``chrY``, ``chrM``."""
-    raw = chrom.strip()
-    if raw.lower().startswith("chr"):
-        suffix = raw[3:]
-    else:
-        suffix = raw
-    upper = suffix.upper()
-    if upper in ("MT", "M"):
-        return "chrM"
-    if upper in ("X", "Y"):
-        return f"chr{upper}"
-    if upper.isdigit():
-        return f"chr{int(upper)}"
-    return raw
-
-
 def is_par_interval(chrom: str, start: int, end: int, genome_build: str = "GRCh38") -> bool:
     """Return True when ``[start, end)`` lies predominantly inside GRCh38/GRCh37 PAR1 or PAR2."""
     c = canonical_chrom(chrom)
-    table = GRCH38_PAR_REGIONS if genome_build.upper().startswith("GRCH38") else GRCH37_PAR_REGIONS
+    table = GRCH38_PAR_REGIONS if validate_build(genome_build) == "GRCh38" else GRCH37_PAR_REGIONS
     regions = table.get(c)
     if not regions or end <= start:
         return False
@@ -78,6 +64,7 @@ def normal_cn_for_interval(
     genome_build: str = "GRCh38",
 ) -> int:
     """Return expected matched-normal copy number (2 diploid, 1 hemizygous, 0 female chrY)."""
+    validate_build(genome_build)
     c = canonical_chrom(chrom)
     if c in AUTOSOMES:
         return 2
@@ -112,11 +99,14 @@ def resolve_array_backend(requested: str = "auto") -> str:
                 return f"parakeet:{candidate}"
         if requested == "parakeet":
             raise RuntimeError(f"No working Parakeet backend found: {avail}")
+    if requested != "auto":
+        raise ValueError(f"Unknown backend {requested}")
     return "numpy"
 
 
 def infer_sex_karyotype(bins: Sequence[DepthBin], genome_build: str = "GRCh38") -> str:
     """Infer genetic sex karyotype (``'XY'``, ``'XX'``, or ``'unknown'``) from matched-normal depth."""
+    validate_build(genome_build)
     auto_depths = [b.normal_depth for b in bins if canonical_chrom(b.chrom) in AUTOSOMES and b.normal_depth > 0.0]
     if not auto_depths:
         return "unknown"
@@ -135,24 +125,30 @@ def infer_sex_karyotype(bins: Sequence[DepthBin], genome_build: str = "GRCh38") 
         b.normal_depth
         for b in bins
         if canonical_chrom(b.chrom) == "chrY"
-        and b.normal_depth > 0.0
         and not is_par_interval(b.chrom, b.start, b.end, genome_build=genome_build)
     ]
     x_ratio = (statistics.median(x_depths) / auto_med) if x_depths else None
     y_ratio = (statistics.median(y_depths) / auto_med) if y_depths else None
 
+    if x_ratio is not None and x_ratio >= 0.85:
+        return "XX"
     if y_ratio is not None and y_ratio >= 0.22:
         return "XY"
     if x_ratio is not None:
         return "XY" if x_ratio < 0.72 else "XX"
     if y_ratio is not None:
-        return "XX" if y_ratio < 0.12 else "XY"
+        # Some shards lack X and include the large unmappable block of Y.
+        covered = sum(d / auto_med >= 0.22 for d in y_depths)
+        if covered >= max(5, len(y_depths) * 0.25):
+            return "XY"
+        return "XX" if y_ratio < 0.12 else "unknown"
     return "unknown"
 
 
 def load_depth_bins_json(path: str | Path) -> tuple[DepthBin, ...]:
     """Load depth + germline het-SNP BAF bins from a JSON file (list or ``{'bins': [...]}``)."""
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    with open_text(path) as handle:
+        payload = json.load(handle)
     raw_bins = payload["bins"] if isinstance(payload, dict) else payload
     out: list[DepthBin] = []
     for row in raw_bins:
@@ -207,12 +203,14 @@ def extract_vcf_ad_vaf(
             raw_af = sample_vals[idx_map[af_key]]
             if raw_af not in ("", "."):
                 af_parts = raw_af.split(",")
-                pick = af_parts[alt_index - 1] if len(af_parts) >= alt_index else af_parts[0]
+                pick = af_parts[alt_index - 1] if len(af_parts) >= alt_index else "."
                 try:
                     vaf = float(pick)
-                    break
                 except ValueError:
-                    pass
+                    continue
+                if not 0 <= vaf <= 1:
+                    raise ValueError(f"Invalid VAF {vaf}")
+                break
 
     if ref_c is None and alt_c is None and dp is not None and vaf is not None and dp > 0:
         alt_c = round(dp * vaf)
@@ -229,25 +227,29 @@ def resolve_tumor_sample_column(
     normal_sample: str | None = None,
 ) -> int:
     """Resolve the 0-based tumor sample index among VCF sample columns."""
+    for name in (normal_sample, tumor_sample):
+        if name and name not in header_samples:
+            raise ValueError(f"Missing VCF sample {name!r}. Available samples: {', '.join(header_samples)}")
     if not header_samples:
         return 0
-    if tumor_sample and tumor_sample in header_samples:
+    if tumor_sample:
         return list(header_samples).index(tumor_sample)
     if len(header_samples) == 1:
         return 0
-    if normal_sample and normal_sample in header_samples:
-        for i, name in enumerate(header_samples):
-            if name != normal_sample:
-                return i
-    for i, name in enumerate(header_samples):
-        low = name.lower()
-        if "tumor" in low or "tumour" in low:
-            return i
-    for i, name in enumerate(header_samples):
-        low = name.lower()
-        if "normal" not in low and "germline" not in low and "blood" not in low:
-            return i
-    return 0
+    if normal_sample:
+        if normal_sample not in header_samples:
+            raise ValueError("Missing normal sample")
+        if len(header_samples) == 2:
+            return 1 - list(header_samples).index(normal_sample)
+    tumor_indices = [i for i, s in enumerate(header_samples) if "tumor" in s.lower() or "tumour" in s.lower()]
+    if len(tumor_indices) == 1:
+        return tumor_indices[0]
+    candidates = [
+        i for i, s in enumerate(header_samples) if not any(k in s.lower() for k in ("normal", "blood", "germline"))
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError("Ambiguous multi-sample VCF. Specify tumor_sample or --tumor-sample.")
 
 
 def load_somatic_snv_vafs(
@@ -259,41 +261,18 @@ def load_somatic_snv_vafs(
     normal_sample: str | None = None,
 ) -> list[tuple[str, int, float]]:
     """Read PASS autosomal somatic SNV ``(chrom, pos, vaf)`` records for purity anchoring."""
-    path = Path(vcf_path)
-    opener = gzip.open if path.suffix == ".gz" else open
-    tumor_col = 0
-    records: list[tuple[str, int, float]] = []
+    from .variants import read_variants
 
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith("#CHROM"):
-                hdr = line.rstrip("\r\n").split("\t")
-                if len(hdr) >= 10:
-                    tumor_col = resolve_tumor_sample_column(
-                        hdr[9:], tumor_sample=tumor_sample, normal_sample=normal_sample
-                    )
-                continue
-            if line.startswith("#"):
-                continue
-            cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 10:
-                continue
-            chrom_raw, pos_s, _, ref, alt_field, _, filt, _, fmt_s = cols[:9]
-            if filt not in ("PASS", "."):
-                continue
-            chrom = canonical_chrom(chrom_raw)
-            if chrom not in AUTOSOMES:
-                continue
-            alt = alt_field.split(",", 1)[0]
-            if len(ref) != 1 or len(alt) != 1 or ref.upper() == alt.upper():
-                continue
-            ref_c, alt_c, vaf = extract_vcf_ad_vaf(fmt_s.split(":"), cols[9 + tumor_col].split(":"), alt_index=1)
-            if vaf is None or alt_c is None or ref_c is None:
-                continue
-            if ref_c + alt_c < min_depth or alt_c < 2:
-                continue
-            records.append((chrom, int(pos_s), float(vaf)))
-
+    records = [
+        (v.chrom, v.pos, v.vaf)
+        for v in read_variants(vcf_path, tumor_sample=tumor_sample, normal_sample=normal_sample)
+        if v.chrom in AUTOSOMES
+        and v.is_snv
+        and v.vaf is not None
+        and (v.depth or 0) >= min_depth
+        and (v.alt_count or 0) >= 2
+        and (v.normal_vaf or 0) < MAX_NORMAL_VAF
+    ]
     if len(records) > max_snvs:
         step = len(records) / max_snvs
         records = [records[int(i * step)] for i in range(max_snvs)]
@@ -331,13 +310,12 @@ def gc_normalize_log2_ratios(bins: Sequence[DepthBin]) -> list[float]:
             gc_buckets.setdefault(bucket, []).append(lr)
 
     bucket_bias = {k: statistics.median(v) for k, v in gc_buckets.items() if len(v) >= 10}
-    corrected: list[float] = []
-    for r, b in zip(raw, bins, strict=True):
-        if bucket_bias and b.gc_fraction is not None:
-            bucket = round(max(0.20, min(0.75, b.gc_fraction)) * 20)
-            corrected.append(r - bucket_bias.get(bucket, 0.0))
-        else:
-            corrected.append(r)
+    corrected = raw
+    if bucket_bias:
+        keys = sorted(bucket_bias)
+        gc = np.array([b.gc_fraction if b.gc_fraction is not None else np.nan for b in bins])
+        bias = np.interp(gc * 20, keys, [bucket_bias[k] for k in keys])
+        corrected = (np.asarray(raw) - np.nan_to_num(bias)).tolist()
 
     auto_corr = [r for r, b in zip(corrected, bins, strict=True) if canonical_chrom(b.chrom) in AUTOSOMES]
     center = statistics.median(auto_corr) if auto_corr else statistics.median(corrected)
@@ -358,8 +336,6 @@ def segment_chromosome_bins(
     n = len(bins)
     if n == 0:
         return []
-    if n <= min_bins:
-        return [(0, n)]
 
     # Split at large unmapped gaps (centromeres / acrocentric gaps) and PAR boundaries first.
     hard_splits: set[int] = {0, n}
@@ -367,77 +343,40 @@ def segment_chromosome_bins(
         if bins[i].start - bins[i - 1].end >= max_gap_bp:
             hard_splits.add(i)
 
-    # Identify candidate SV breakpoint bin boundaries.
-    sv_break_indices: set[int] = set()
+    starts = [b.start for b in bins]
+    boost = np.ones(n + 1)
     for bp in sv_breakpoints:
-        for i in range(1, n):
-            if bins[i - 1].start < bp <= bins[i].start:
-                sv_break_indices.add(i)
-                break
+        boost[bisect_left(starts, bp)] = 1.6
 
-    p_lr = [0.0] * (n + 1)
-    p_lr2 = [0.0] * (n + 1)
-    p_bd = [0.0] * (n + 1)
-    p_bd2 = [0.0] * (n + 1)
-    p_bn = [0] * (n + 1)
-    for i in range(n):
-        x = log2rs[i]
-        p_lr[i + 1] = p_lr[i] + x
-        p_lr2[i + 1] = p_lr2[i] + x * x
-        baf = None if ignore_baf else bins[i].minor_baf
-        if baf is not None:
-            dev = 0.5 - baf
-            p_bd[i + 1] = p_bd[i] + dev
-            p_bd2[i + 1] = p_bd2[i] + dev * dev
-            p_bn[i + 1] = p_bn[i] + 1
-        else:
-            p_bd[i + 1] = p_bd[i]
-            p_bd2[i + 1] = p_bd2[i]
-            p_bn[i + 1] = p_bn[i]
-
-    def sse(lo: int, hi: int) -> float:
-        m = hi - lo
-        s1 = p_lr[hi] - p_lr[lo]
-        s2 = p_lr2[hi] - p_lr2[lo]
-        sse_lr = max(0.0, s2 - (s1 * s1) / max(1, m))
-        bn = p_bn[hi] - p_bn[lo]
-        if bn > 0:
-            b1 = p_bd[hi] - p_bd[lo]
-            b2 = p_bd2[hi] - p_bd2[lo]
-            sse_baf = 8.0 * max(0.0, b2 - (b1 * b1) / bn)
-        else:
-            sse_baf = 0.0
-        return sse_lr + sse_baf
-
+    # Reduction in residual sum of squares for every possible split.
+    lr_sum = np.r_[0.0, np.cumsum(log2rs)]
+    baf = np.asarray([b.minor_baf for b in bins], dtype=float)
+    baf_sum = np.r_[0.0, np.nancumsum(baf)]
+    baf_n = np.r_[0, np.cumsum(np.isfinite(baf))]
+    use_baf = not ignore_baf and baf_n[-1] > 0
     spans: list[tuple[int, int]] = []
-
-    def split_span(lo: int, hi: int) -> None:
-        if hi - lo < 2 * min_bins:
-            spans.append((lo, hi))
-            return
-        base = sse(lo, hi)
-        best_gain = 0.0
-        best_mid = -1
-        for mid in range(lo + min_bins, hi - min_bins + 1):
-            gain = base - (sse(lo, mid) + sse(mid, hi))
-            if mid in sv_break_indices:
-                # Lower the penalty bar when a somatic SV breakend corroborates the step.
-                gain *= 1.6
-            if gain > best_gain:
-                best_gain = gain
-                best_mid = mid
-        thresh = penalty * max(1.0, math.log(hi - lo + 1))
-        if best_mid != -1 and best_gain > thresh:
-            split_span(lo, best_mid)
-            split_span(best_mid, hi)
-        else:
-            spans.append((lo, hi))
-
-    ordered_splits = sorted(hard_splits)
-    for left, right in itertools.pairwise(ordered_splits):
-        if right > left:
-            split_span(left, right)
-    return spans
+    pending = list(itertools.pairwise(sorted(hard_splits)))
+    while pending:
+        lo, hi = pending.pop()
+        if hi - lo >= 2 * min_bins:
+            mids = np.arange(lo + min_bins, hi - min_bins + 1)
+            left, right = mids - lo, hi - mids
+            delta = (lr_sum[mids] - lr_sum[lo]) / left - (lr_sum[hi] - lr_sum[mids]) / right
+            gains = left * right / (hi - lo) * delta**2
+            if use_baf:
+                nl, nr = baf_n[mids] - baf_n[lo], baf_n[hi] - baf_n[mids]
+                diff = (baf_sum[mids] - baf_sum[lo]) / np.maximum(nl, 1) - (baf_sum[hi] - baf_sum[mids]) / np.maximum(
+                    nr, 1
+                )
+                gains += 8 * nl * nr / np.maximum(nl + nr, 1) * diff**2
+            gains *= boost[mids]
+            best = int(gains.argmax())
+            if gains[best] > penalty * max(1.0, math.log(hi - lo + 1)):
+                mid = int(mids[best])
+                pending.extend(((lo, mid), (mid, hi)))
+                continue
+        spans.append((lo, hi))
+    return sorted(spans)
 
 
 def cn_grid_loss_f64(
@@ -469,8 +408,7 @@ def cn_grid_loss_f64(
 
     seg_loss = weights * (tot_err + has_baf * (minor_err + baf_err))
     total_loss = np.sum(seg_loss, axis=0)
-    ploidy_reg = 0.015 * (ploidy_grid[0] - 2.0) * (ploidy_grid[0] - 2.0)
-    return total_loss + ploidy_reg
+    return total_loss
 
 
 def cn_grid_loss_f32(
@@ -506,8 +444,7 @@ def cn_grid_loss_f32(
 
     seg_loss = weights * (tot_err + has_baf * (minor_err + baf_err))
     total_loss = np.sum(seg_loss, axis=0)
-    ploidy_reg = np.float32(0.015) * (ploidy_grid[0] - two) * (ploidy_grid[0] - two)
-    return total_loss + ploidy_reg
+    return total_loss
 
 
 def compile_cn_kernel(sub_backend: str, use_f32: bool) -> Any:
@@ -530,25 +467,39 @@ def somatic_vaf_grid_penalty(
     ploidy_vals: np.ndarray,
 ) -> np.ndarray:
     """Score how well autosomal somatic SNV VAFs align with integer-multiplicity clonal states."""
-    # Map somatic SNVs onto raw autosomal segments.
-    by_chrom: dict[str, list[tuple[int, int, float]]] = {}
-    for chrom, start, end, lr, _baf, _nb, _par in raw_segments:
+    by_chrom: dict[str, list[tuple[int, int, float, float | None]]] = {}
+    for chrom, start, end, lr, baf, _, _ in raw_segments:
         if chrom in AUTOSOMES:
-            by_chrom.setdefault(chrom, []).append((start, end, lr))
-
-    matched_lr: list[float] = []
-    matched_vaf: list[float] = []
+            by_chrom.setdefault(chrom, []).append((start, end, lr, baf))
+    for values in by_chrom.values():
+        values.sort()
+    matched_lr, matched_vaf, matched_baf = [], [], []
     for chrom_raw, pos, vaf in somatic_vafs:
-        chrom = canonical_chrom(chrom_raw)
-        for start, end, lr in by_chrom.get(chrom, ()):
-            if start < pos <= end:
-                matched_lr.append(lr)
-                matched_vaf.append(vaf)
-                break
-
+        rows = by_chrom.get(canonical_chrom(chrom_raw), [])
+        idx = bisect_left(rows, pos, key=lambda row: row[0]) - 1
+        if idx >= 0 and pos <= rows[idx][1]:
+            matched_lr.append(rows[idx][2])
+            matched_baf.append(rows[idx][3])
+            matched_vaf.append(vaf)
     if len(matched_vaf) < 10:
         return np.zeros((len(purity_vals), len(ploidy_vals)), dtype=np.float64)
 
+    total = np.zeros((len(purity_vals), len(ploidy_vals)))
+    for offset in range(0, len(matched_vaf), 128):
+        vafs = matched_vaf[offset : offset + 128]
+        total += len(vafs) * vaf_block_loss(
+            matched_lr[offset : offset + 128], vafs, purity_vals, ploidy_vals, matched_baf[offset : offset + 128]
+        )
+    return total / len(matched_vaf)
+
+
+def vaf_block_loss(
+    matched_lr: Sequence[float],
+    matched_vaf: Sequence[float],
+    purity_vals: np.ndarray,
+    ploidy_vals: np.ndarray,
+    minor_bafs: Sequence[float | None] | None = None,
+) -> np.ndarray:
     r2 = np.power(2.0, np.asarray(matched_lr, dtype=np.float64))[:, None, None]
     vaf_obs = np.asarray(matched_vaf, dtype=np.float64)[:, None, None]
     p = purity_vals[None, :, None]
@@ -557,16 +508,38 @@ def somatic_vaf_grid_penalty(
     denom_mean = 2.0 * (1.0 - p) + p * q
     cn_tot = np.maximum(1.0, np.rint((r2 * denom_mean - 2.0 * (1.0 - p)) / p))
     seg_denom = 2.0 * (1.0 - p) + p * cn_tot
-    # Compare observed VAF against nearest plausible integer clonal multiplicity (m = 1..max(1, cn_tot)).
-    implied_mult = np.clip((vaf_obs * seg_denom) / np.maximum(p, 1e-4), 0.25, np.maximum(1.0, cn_tot))
-    nearest_mult = np.maximum(1.0, np.rint(implied_mult))
-    # Cap over-prediction: if observed VAF > clonal m=cn_tot ceiling, penalize strongly.
-    max_clonal_vaf = (p * cn_tot) / np.maximum(seg_denom, 1e-6)
+    minor = np.floor(cn_tot / 2)
+    if minor_bafs is not None:
+        baf = np.asarray(minor_bafs, dtype=float)[:, None, None]
+        inferred = np.rint((baf * seg_denom - (1 - p)) / p)
+        minor = np.where(np.isnan(baf), minor, np.clip(inferred, 0, minor))
+    major = cn_tot - minor
+    nearest_mult = np.clip(np.rint(vaf_obs * seg_denom / p), 1, major)
+    max_clonal_vaf = p * major / seg_denom
     overshoot = np.maximum(0.0, vaf_obs - max_clonal_vaf - 0.05)
     pred_vaf = (p * nearest_mult) / np.maximum(seg_denom, 1e-6)
-    # Trim top/bottom residuals so subclonal variants do not dominate.
+    # Score residuals for the clonal multiplicity model.
     sq_err = (vaf_obs - pred_vaf) ** 2 + 6.0 * (overshoot**2)
     return 0.65 * np.mean(sq_err, axis=0)
+
+
+def _pool_targets(items: list[tuple[DepthBin, float]], window: int) -> list[tuple[DepthBin, float]]:
+    """Stabilize noisy, uneven exome target ratios with within-window medians."""
+    pooled = []
+    for _, targets in itertools.groupby(items, key=lambda pair: pair[0].start // window):
+        group = list(targets)
+        first, last = group[0][0], group[-1][0]
+        bafs = [b.minor_baf for b, _ in group if b.minor_baf is not None]
+        b = replace(
+            first,
+            end=last.end,
+            minor_baf=statistics.median(bafs) if bafs else None,
+            n_het_snps=sum(b.n_het_snps for b, _ in group),
+            h1_depth=None,
+            h2_depth=None,
+        )
+        pooled.append((b, statistics.median(lr for _, lr in group)))
+    return pooled
 
 
 def profile_cn(
@@ -584,7 +557,10 @@ def profile_cn(
     min_ploidy: float = 1.20,
     max_ploidy: float = 5.20,
     ploidy_grid_points: int = 81,
-    segmentation_penalty: float = 0.08,
+    assay: str = "wgs",
+    preservation: str = "unknown",
+    segmentation_penalty: float | None = None,
+    wes_window_bp: int = 1_000_000,
     min_segment_bins: int = 2,
     loh_minor_cn_threshold: float = 0.45,
     loh_baf_threshold: float = 0.18,
@@ -600,7 +576,7 @@ def profile_cn(
     genome_build
         Reference genome build (``"GRCh38"`` or ``"GRCh37"``) for PAR1/PAR2 scaling.
     somatic_vafs
-        Optional autosomal somatic SNV ``(chrom, pos, vaf)`` tuples (Step 2) used to
+        Optional autosomal somatic SNV ``(chrom, pos, vaf)`` tuples used to
         anchor purity/ploidy solutions against clonal multiplicity peaks.
     rna_purity_prior
         Optional RNA-derived purity estimate in ``(0, 1]`` used as a gentle Gaussian prior.
@@ -617,8 +593,35 @@ def profile_cn(
     CopyNumberResult
         Joint copy-number, purity, ploidy, WGD, and sex-karyotype inference result.
     """
+    if not (
+        0 < min_purity <= max_purity <= 1
+        and 0 < min_ploidy <= max_ploidy
+        and min_segment_bins > 0
+        and purity_grid_points >= 1
+        and ploidy_grid_points >= 1
+    ):
+        raise ValueError("Invalid CN grid or minimum segment size")
+    if rna_purity_prior is not None and not 0 < rna_purity_prior <= 1:
+        raise ValueError("RNA purity prior must be in (0, 1]")
+    if segmentation_penalty is None:
+        segmentation_penalty = 0.08 * (1.8 if assay != "wgs" else 1) * (1.5 if preservation == "ffpe" else 1)
+    if segmentation_penalty < 0 or wes_window_bp < 0 or rna_purity_weight < 0:
+        raise ValueError("Penalties, window size and prior weight must be nonnegative")
     if not bins:
         raise ValueError("profile_cn requires at least one DepthBin")
+    if genome_build not in ("GRCh37", "GRCh38") or assay not in ("wgs", "wes", "panel"):
+        raise ValueError("Expected GRCh37/GRCh38 and wgs/wes/panel")
+    for b in bins:
+        if (
+            b.n_het_snps < 0
+            or (b.gc_fraction is not None and not 0 <= b.gc_fraction <= 1)
+            or any(x is not None and (not math.isfinite(x) or x < 0) for x in (b.h1_depth, b.h2_depth))
+            or b.start < 0
+            or b.end <= b.start
+            or not all(math.isfinite(x) and x >= 0 for x in [b.normal_depth, b.tumor_depth])
+            or (b.minor_baf is not None and not 0 <= b.minor_baf <= 0.5)
+        ):
+            raise ValueError(f"Invalid depth bin: {b}")
     t0 = time.perf_counter()
     backend_used = resolve_array_backend(backend)
 
@@ -628,7 +631,22 @@ def profile_cn(
     if not valid_bins:
         raise ValueError("All supplied DepthBin records have normal_depth <= 0")
 
-    sex = inferred_sex or infer_sex_karyotype(valid_bins, genome_build=genome_build)
+    if not any(b.tumor_depth > 0 for b in valid_bins):
+        raise ValueError("No tumor coverage in callable bins")
+    sex = inferred_sex or infer_sex_karyotype(bins, genome_build=genome_build)
+    pool = (
+        assay == "wes"
+        and wes_window_bp > 0
+        and len(valid_bins) > 1000
+        and statistics.median(b.end - b.start for b in valid_bins) < 10000
+    )
+    if pool and statistics.median(b.normal_depth for b in valid_bins) >= 20:
+        valid_bins = [b for b in valid_bins if b.normal_depth >= 10]
+    for i, b in enumerate(valid_bins):
+        if b.minor_baf is None and b.h1_depth is not None and b.h2_depth is not None:
+            total = b.h1_depth + b.h2_depth
+            if total:
+                valid_bins[i] = replace(b, minor_baf=min(b.h1_depth, b.h2_depth) / total)
     norm_log2r = gc_normalize_log2_ratios(valid_bins)
 
     sv_by_chrom: dict[str, list[int]] = {}
@@ -641,21 +659,31 @@ def profile_cn(
             sv_hints_used += len(pos_list)
 
     # Group bins by canonical chromosome, keeping PAR and non-PAR intervals separate on chrX/chrY.
-    by_group: dict[tuple[str, bool], list[tuple[DepthBin, float]]] = {}
-    group_order: list[tuple[str, bool]] = []
+    by_chrom: dict[str, list[tuple[DepthBin, float]]] = {}
     for b, lr in zip(valid_bins, norm_log2r, strict=True):
-        cc = canonical_chrom(b.chrom)
-        par_flag = is_par_interval(cc, b.start, b.end, genome_build=genome_build)
-        key = (cc, par_flag)
-        if key not in by_group:
-            group_order.append(key)
-            by_group[key] = []
-        by_group[key].append((b, lr))
+        by_chrom.setdefault(canonical_chrom(b.chrom), []).append((b, lr))
 
-    # Raw segments: (chrom, start, end, median_log2r, median_baf, n_bins, is_par)
+    # Keep PAR1 and PAR2 separate even when the capture panel omits the intervening sequence.
+    regions = GRCH38_PAR_REGIONS if genome_build == "GRCh38" else GRCH37_PAR_REGIONS
+
+    def group_key(item: tuple[DepthBin, float]) -> tuple[str, bool, int]:
+        b = item[0]
+        cc = canonical_chrom(b.chrom)
+        par = is_par_interval(cc, b.start, b.end, genome_build=genome_build)
+        region = sum(b.start + b.end >= 2 * boundary for pair in regions.get(cc, ()) for boundary in pair)
+        return cc, par, region
+
+    ordered = []
+    for cc, pairs in by_chrom.items():
+        pairs.sort(key=lambda item: item[0].start)
+        if any(b[0].start < a[0].end for a, b in itertools.pairwise(pairs)):
+            raise ValueError(f"Overlapping depth bins on {cc}")
+        ordered.extend(pairs)
     raw_segments: list[tuple[str, int, int, float, float | None, int, bool]] = []
-    for cc, par_flag in group_order:
-        items = sorted(by_group[(cc, par_flag)], key=lambda x: x[0].start)
+    for (cc, par_flag, _), group in itertools.groupby(ordered, key=group_key):
+        items = list(group)
+        if pool:
+            items = _pool_targets(items, wes_window_bp)
         grp_bins = [b for b, _ in items]
         grp_lrs = [lr for _, lr in items]
         # Ignore noisy false-het BAF on male hemizygous non-PAR chrX/chrY (#319 fix).
@@ -673,13 +701,22 @@ def profile_cn(
             seg_lr = statistics.median([lr for _, lr in sub])
             seg_bafs = [] if ignore_baf else [b.minor_baf for b, _ in sub if b.minor_baf is not None]
             seg_baf = statistics.median(seg_bafs) if seg_bafs else None
+            if seg_bafs and any(b.n_het_snps > 1 for b, _ in sub):
+                # Weight the segment median by observed heterozygote support.
+                weights = sorted((b.minor_baf, max(1, b.n_het_snps)) for b, _ in sub if b.minor_baf is not None)
+                half = sum(w for _, w in weights) / 2
+                for value, weight in weights:
+                    half -= weight
+                    if half <= 0:
+                        seg_baf = value
+                        break
             raw_segments.append((cc, sub[0][0].start, sub[-1][0].end, seg_lr, seg_baf, len(sub), par_flag))
 
     # Fit purity & ploidy strictly on autosomal segments (avoid sex-chrom ploidy distortion).
     fit_segs = [s for s in raw_segments if s[0] in AUTOSOMES] or raw_segments
     seg_lrs = [s[3] for s in fit_segs]
     seg_bafs = [s[4] for s in fit_segs]
-    raw_weights = [float(max(1, s[2] - s[1])) for s in fit_segs]
+    raw_weights = [float(s[5] if assay != "wgs" else max(1, s[2] - s[1])) for s in fit_segs]
     w_sum = max(1e-9, sum(raw_weights))
     norm_w = [w / w_sum for w in raw_weights]
 
@@ -698,21 +735,52 @@ def profile_cn(
     pg = p_vals.astype(dtype).reshape((1, -1, 1))
     qg = q_vals.astype(dtype).reshape((1, 1, -1))
 
-    if use_parakeet:
-        kernel = compile_cn_kernel(sub_backend, use_f32=use_f32)
-        loss_mat = np.asarray(kernel(r2_arr, baf_arr, has_baf_arr, wt_arr, pg, qg), dtype=np.float64)
-    else:
-        loss_mat = np.asarray(cn_grid_loss_f64(r2_arr, baf_arr, has_baf_arr, wt_arr, pg, qg), dtype=np.float64)
-
+    # Bound scratch space even for exomes with thousands of segments.
+    kernel = compile_cn_kernel(sub_backend, use_f32=use_f32) if use_parakeet else cn_grid_loss_f64
+    loss_mat = np.zeros((len(p_vals), len(q_vals)))
+    for start in range(0, len(fit_segs), 128):
+        part = slice(start, start + 128)
+        block = np.asarray(
+            kernel(r2_arr[part], baf_arr[part], has_baf_arr[part], wt_arr[part], pg, qg), dtype=np.float64
+        )
+        loss_mat += block
+    loss_mat += 0.015 * (q_vals - 2) ** 2
+    broad_signal = any(
+        s[5] >= 10 and (abs(s[3]) >= 0.20 or (s[4] is not None and s[4] < 0.33)) for s in fit_segs if s[0] in AUTOSOMES
+    )
+    depth_only = (
+        float(p_vals[int(np.argmin(loss_mat.min(axis=1)))])
+        if broad_signal and np.ptp(loss_mat.min(axis=1)) > 1e-6
+        else None
+    )
     somatic_anchored = False
     if somatic_vafs and len(somatic_vafs) >= 10:
-        loss_mat = loss_mat + somatic_vaf_grid_penalty(fit_segs, somatic_vafs, p_vals, q_vals)
-        somatic_anchored = True
+        penalty = somatic_vaf_grid_penalty(fit_segs, somatic_vafs, p_vals, q_vals)
+        if np.any(penalty):
+            loss_mat += penalty
+            somatic_anchored = True
 
     if rna_purity_prior is not None and 0.0 < rna_purity_prior <= 1.0:
         loss_mat = loss_mat + rna_purity_weight * ((p_vals[:, None] - float(rna_purity_prior)) ** 2)
 
+    # Envelope over near-optimal solutions including distinct ploidy modes.
+    profile_loss = loss_mat.min(axis=1)
+    tolerance = {"wgs": 0.004, "wes": 0.012, "panel": 0.025}[assay]
+    if preservation == "ffpe":
+        tolerance *= 1.5
+    supported = p_vals[profile_loss <= np.min(profile_loss) + tolerance]
+    identifiable = (
+        (depth_only is not None or somatic_anchored)
+        and np.ptp(supported) < 0.95 * (max_purity - min_purity)
+        and assay != "panel"
+    )
     best_i, best_j = divmod(int(np.argmin(loss_mat)), len(q_vals))
+    if purity_grid_points == 1:
+        identifiable = True
+    if not identifiable and not somatic_anchored and rna_purity_prior is None:
+        # Tie-break on a pure-sample scaling for relative CN only. Do not report this as a purity estimate.
+        best_i = len(p_vals) - 1
+        best_j = int(np.argmin(loss_mat[best_i]))
     purity = round(float(p_vals[best_i]), 4)
     ploidy = round(float(q_vals[best_j]), 4)
 
@@ -777,7 +845,15 @@ def profile_cn(
     wgd = bool(auto_bp > 0 and (major_ge2_bp / auto_bp) >= 0.50)
     result = CopyNumberResult(
         purity=purity,
-        ploidy=ploidy,
+        purity_range=(round(float(supported[0]), 4), round(float(supported[-1]), 4))
+        if identifiable and purity_grid_points > 1 and max_purity > min_purity
+        else None,
+        purity_identifiable=bool(identifiable),
+        depth_only_purity=round(depth_only, 4) if depth_only is not None and identifiable else None,
+        median_cn_scale=ploidy,
+        ploidy=round(sum((s.end - s.start) * s.cn_total for s in segments if s.chrom in AUTOSOMES) / auto_bp, 4)
+        if auto_bp
+        else ploidy,
         wgd=wgd,
         inferred_sex=sex,
         segments=tuple(segments),
@@ -817,54 +893,15 @@ def write_cn_segments_tsv(result: CopyNumberResult, path: str | Path) -> Path:
     """Write allele-specific copy-number segments as 1-based inclusive Vaxrank-compatible TSV."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["chrom\tstart\tend\tcn_major\tcn_minor\tcn_total\tlog2_ratio\tminor_baf\tloh\tis_par"]
+    lines = [
+        "chrom\tstart\tend\tcn_major\tcn_minor\tcn_total\tlog2_ratio\tminor_baf\tloh\tis_par\tn_bins\tsubclonal_cn"
+    ]
     for seg in result.segments:
         baf_str = "" if seg.minor_baf is None else f"{seg.minor_baf:.4f}"
         lines.append(
             f"{seg.chrom}\t{seg.start + 1}\t{seg.end}\t{seg.cn_major}\t{seg.cn_minor}\t"
             f"{seg.cn_total}\t{seg.log2_ratio:.4f}\t{baf_str}\t{str(seg.loh).lower()}\t{str(seg.is_par).lower()}"
+            f"\t{seg.n_bins}\t{seg.subclonal_cn if seg.subclonal_cn is not None else ''}"
         )
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out
-
-
-def write_purity_evidence_json(
-    result: CopyNumberResult,
-    path: str | Path,
-    *,
-    patient_id: str = "SAMPLE",
-    rna_context: RnaContextResult | None = None,
-) -> Path:
-    """Write ``openvax2.purity_evidence.v1`` JSON combining DNA CN purity and optional RNA purity."""
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    estimates: list[dict[str, Any]] = [
-        {
-            "method": "ponder_cn",
-            "modality": "dna",
-            "purity": result.purity,
-            "ploidy": result.ploidy,
-            "wgd": result.wgd,
-            "inferred_sex": result.inferred_sex,
-            "somatic_vaf_anchored": result.somatic_vaf_anchored,
-        }
-    ]
-    if rna_context is not None and rna_context.rna_purity_estimate is not None:
-        estimates.append(
-            {
-                "method": f"ponder_rna_{rna_context.source}",
-                "modality": "rna",
-                "purity": rna_context.rna_purity_estimate,
-                "confidence": rna_context.rna_purity_confidence,
-                "cancer_type": rna_context.inferred_cancer_type,
-            }
-        )
-    payload = {
-        "schema": "openvax2.purity_evidence.v1",
-        "patient_id": patient_id,
-        "consensus_purity": result.purity,
-        "consensus_ploidy": result.ploidy,
-        "estimates": estimates,
-    }
-    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out

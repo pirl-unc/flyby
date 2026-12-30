@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ruff check ponder tests
+ruff check flyby tests
 echo "Passes ruff check"
-ty check --error-on-warning ponder
+ty check --error-on-warning flyby
 echo "Passes ty check"

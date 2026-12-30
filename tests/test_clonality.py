@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ponder import (
+from flyby import (
     ClonalityRow,
     CopyNumberResult,
     CopyNumberSegment,
@@ -128,6 +128,6 @@ def test_clonality_ccf_reaches_1_and_separates_subclone(tmp_path: Path):
     assert out_tsv.is_file()
     header = out_tsv.read_text(encoding="utf-8").splitlines()[0]
     assert (
-        header
-        == "mutation_id\tsample_id\tcluster_id\tcellular_prevalence\tcellular_prevalence_std\tcluster_assignment_prob"
+        header == "mutation_id\tsample_id\tcluster_id\tcellular_prevalence\tcellular_prevalence_std"
+        "\tcluster_assignment_prob\tdna_ccf\tsource_tool"
     )

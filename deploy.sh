@@ -1,25 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-VERSION=$(python -c "from ponder.version import __version__; print(__version__)")
-echo "=== Deploying ponder $VERSION ==="
-
+cd "$(dirname "$0")"
+VERSION=$(python -c "from flyby.version import __version__; print(__version__)")
 if [[ -n "$(git status --porcelain)" ]]; then
-    echo "ERROR: working tree is not clean"
-    git status --short
+    echo "Release requires a clean working tree"
     exit 1
 fi
-
-if ! git tag -l "v$VERSION" | grep -q .; then
-    echo "ERROR: tag v$VERSION does not exist. Run: git tag v$VERSION && git push origin v$VERSION"
+if [[ "$(git rev-parse --verify "refs/tags/v$VERSION^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+    echo "Expected v$VERSION to point at HEAD"
     exit 1
 fi
-
-bash lint.sh
-bash test.sh
-
-rm -rf dist/
-python -m build
-python -m twine check dist/*
-python -m twine upload dist/*
-echo "=== ponder $VERSION deployed to PyPI ==="
+./lint.sh
+./test.sh
+mkdir -p dist
+artifacts=$(mktemp -d "dist/flyby-$VERSION.XXXXXXXX")
+python -m build --outdir "$artifacts"
+python -m twine check --strict "$artifacts"/*
+python -m twine upload "$artifacts"/*

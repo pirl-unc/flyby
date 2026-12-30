@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ponder import contextualize_rna, integrate, screen
-from ponder.cli import main
+from flyby import contextualize_rna, integrate, screen
+from flyby.cli import main
 
 FIXTURE_CN = Path(__file__).parent / "fixtures" / "real_melanoma_shard_cn_bins.json"
 
@@ -57,7 +57,7 @@ def test_two_stage_screen_then_integrate_end_to_end(tmp_path: Path):
         vcf_rows.append(f"chr7\t{140_000_000 + i * 20_000}\t.\tC\tT\t.\tPASS\t.\tGT:AD:DP\t0/1:50,10:60")
     somatic_vcf.write_text("\n".join(vcf_rows) + "\n", encoding="utf-8")
 
-    out_dir = tmp_path / "ponder_out"
+    out_dir = tmp_path / "flyby_out"
     profile = integrate(
         depth_bins=FIXTURE_CN,
         patient_id="P001",
@@ -86,7 +86,7 @@ def test_two_stage_screen_then_integrate_end_to_end(tmp_path: Path):
         assert (out_dir / fname).is_file()
 
     mhc_payload = json.loads((out_dir / "mhc_allele_status.json").read_text(encoding="utf-8"))
-    assert mhc_payload["schema"] == "openvax.mhc_allele_status.v1"
+    assert mhc_payload["schema"] == "vaxrank.mhc_allele_status.v1"
     assert len(mhc_payload["alleles"]) == 3
 
 

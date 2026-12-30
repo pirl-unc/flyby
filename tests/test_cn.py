@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import ponder
-from ponder import DepthBin, infer_sex_karyotype, is_par_interval, load_depth_bins_json, lookup_segment, profile_cn
+import flyby
+from flyby import DepthBin, infer_sex_karyotype, is_par_interval, load_depth_bins_json, lookup_segment, profile_cn
 
 FIXTURE_CN = Path(__file__).parent / "fixtures" / "real_melanoma_shard_cn_bins.json"
 
@@ -158,7 +158,7 @@ def test_somatic_vaf_anchoring_and_parakeet_numpy_parity():
 
 def test_real_melanoma_wgs_shard_fixture():
     bins = load_depth_bins_json(FIXTURE_CN)
-    res = ponder.profile_cn(bins, genome_build="GRCh38", backend="auto")
+    res = flyby.profile_cn(bins, genome_build="GRCh38", backend="auto")
 
     assert res.inferred_sex == "XY"
     assert res.excluded_zero_depth_bins > 0
@@ -173,3 +173,11 @@ def test_real_melanoma_wgs_shard_fixture():
     chry_segs = [s for s in res.segments if s.chrom == "chrY" and not s.is_par]
     assert chry_segs
     assert all(s.cn_total == 0 for s in chry_segs)
+
+
+def test_pars_do_not_span_the_entire_chromosome():
+    bins = make_synthetic_male_genome()
+    bins.append(DepthBin("X", 155_800_000, 155_900_000, 40, 40))
+    segs = [s for s in profile_cn(bins, backend="numpy").segments if s.chrom == "chrX"]
+    assert [s.is_par for s in segs] == [True, False, True]
+    assert segs[0].end <= segs[1].start and segs[1].end <= segs[2].start

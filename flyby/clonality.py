@@ -1,52 +1,24 @@
-"""Parakeet-accelerated CAVI clonal deconvolution (coding-priority, ``[0.01, 1.00]`` CCF grid).
-
-Guarantees 100% inclusion of coding somatic variants (both SNVs and indels) before
-filling the remaining genome-wide budget with deterministically stratified somatic
-SNVs, solving the genotype-state variational mixture model with Parakeet or NumPy.
-"""
+"""Variational mixture over a CCF grid with matched Parakeet and NumPy kernels."""
 
 from __future__ import annotations
 
-import gzip
-import hashlib
 import importlib
 import math
 import time
-from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .cn import (
-    NUCLEAR_CHROMS,
-    canonical_chrom,
-    extract_vcf_ad_vaf,
-    lookup_segment,
-    normal_cn_for_interval,
     resolve_array_backend,
-    resolve_tumor_sample_column,
 )
-from .models import ClonalityResult, ClonalityVariantFit, CopyNumberResult
+from .evidence import clonality_rows, estimate_purity
+from .models import ClonalityResult, ClonalityRow, ClonalityVariantFit, CopyNumberResult
+from .variants import merge_variants, read_variants
 
 _COMPILED_CLONE_KERNELS: dict[tuple[str, str], Any] = {}
-
-
-@dataclass(frozen=True, slots=True)
-class ClonalityRow:
-    """Single somatic variant input row for clonal deconvolution."""
-
-    mutation_id: str
-    sample_id: str
-    ref_counts: int
-    alt_counts: int
-    normal_cn: int
-    major_cn: int
-    minor_cn: int
-    purity: float
-    is_coding: bool = False
 
 
 def lgamma_lanczos_f64(x: Any) -> Any:
@@ -146,174 +118,57 @@ def digamma_scalar(x: float) -> float:
     return result + math.log(x) - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
 
 
-def read_vcf_clonality_candidates(
-    vcf_path: str | Path,
-    cn_result: CopyNumberResult,
-    *,
-    sample_id: str,
-    is_coding: bool,
-    allow_indels: bool,
-    min_depth: int,
-    min_alt: int,
-    genome_build: str,
-    tumor_sample: str | None = None,
-    normal_sample: str | None = None,
-) -> list[ClonalityRow]:
-    """Read eligible somatic variants from a VCF and annotate with allele-specific CN."""
-    path = Path(vcf_path)
-    opener = gzip.open if path.suffix == ".gz" else open
-    tumor_col = 0
-    rows: list[ClonalityRow] = []
-
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith("#CHROM"):
-                hdr = line.rstrip("\r\n").split("\t")
-                if len(hdr) >= 10:
-                    tumor_col = resolve_tumor_sample_column(
-                        hdr[9:], tumor_sample=tumor_sample, normal_sample=normal_sample
-                    )
-                continue
-            if line.startswith("#"):
-                continue
-            cols = line.rstrip("\r\n").split("\t")
-            if len(cols) < 10:
-                continue
-            chrom_raw, pos_s, _, ref, alt_field, _, filt, _, fmt_s = cols[:9]
-            if filt not in ("PASS", "."):
-                continue
-            chrom = canonical_chrom(chrom_raw)
-            if chrom not in NUCLEAR_CHROMS:
-                continue
-            pos = int(pos_s)
-            fmt = fmt_s.split(":")
-            sample_vals = cols[9 + tumor_col].split(":")
-            for alt_i, alt in enumerate(alt_field.split(","), start=1):
-                if not alt or alt == "." or alt.startswith("<") or ref.upper() == alt.upper():
-                    continue
-                is_snv = len(ref) == 1 and len(alt) == 1
-                if not is_snv and not allow_indels:
-                    continue
-                ref_c, alt_c, _vaf = extract_vcf_ad_vaf(fmt, sample_vals, alt_index=alt_i)
-                if ref_c is None or alt_c is None:
-                    continue
-                if ref_c + alt_c < min_depth or alt_c < min_alt:
-                    continue
-                seg = lookup_segment(cn_result.segments, chrom, pos - 1, pos)
-                major_cn = max(1, seg.cn_major) if seg else 1
-                minor_cn = max(0, seg.cn_minor) if seg else 1
-                norm_cn = normal_cn_for_interval(chrom, pos - 1, pos, cn_result.inferred_sex, genome_build=genome_build)
-                if norm_cn == 0:
-                    continue
-                rows.append(
-                    ClonalityRow(
-                        mutation_id=f"{chrom}:{pos}:{ref}:{alt}",
-                        sample_id=sample_id,
-                        ref_counts=ref_c,
-                        alt_counts=alt_c,
-                        normal_cn=norm_cn,
-                        major_cn=major_cn,
-                        minor_cn=minor_cn,
-                        purity=cn_result.purity,
-                        is_coding=is_coding,
-                    )
-                )
-    return rows
+def select_rows(rows: Sequence[ClonalityRow], limit: int | None) -> tuple[ClonalityRow, ...]:
+    """Prioritize coding alleles and spread an optional remaining budget across sorted loci."""
+    if limit is None or len(rows) <= limit:
+        return tuple(rows)
+    if limit < 1:
+        raise ValueError("Expected a positive fit budget")
+    coding = {r.mutation_id for r in rows if r.is_coding}
+    other = sorted({r.mutation_id for r in rows} - coding)
+    k = min(len(other), max(0, limit - len(coding)))
+    chosen = set(sorted(coding)[:limit]) | {other[i * len(other) // k] for i in range(k)}
+    return tuple(r for r in rows if r.mutation_id in chosen)
 
 
 def build_clonality_rows(
     somatic_vcf: str | Path,
-    cn_result: CopyNumberResult,
+    cn_result: CopyNumberResult | None = None,
     *,
     sample_id: str = "tumor",
     coding_vcf: str | Path | None = None,
-    max_variants: int = 2500,
+    max_variants: int | None = None,
     min_depth: int = 15,
     min_alt: int = 2,
+    purity: float | None = None,
     genome_build: str = "GRCh38",
+    assay: str = "wgs",
+    preservation: str = "unknown",
     tumor_sample: str | None = None,
     normal_sample: str | None = None,
 ) -> tuple[tuple[ClonalityRow, ...], int, int]:
-    """Build coding-priority clonality input rows (100% coding SNVs+indels + stratified WGS SNVs).
+    """Build count-supported rows with optional CN and supplied or inferred purity."""
+    from .common import validate_build
 
-    Returns
-    -------
-    tuple[tuple[ClonalityRow, ...], int, int]
-        ``(selected_rows, coding_included, coding_total)``.
-    """
-    selected: dict[str, ClonalityRow] = {}
-    coding_total = 0
-
-    if coding_vcf is not None and Path(coding_vcf).is_file():
-        coding_rows = read_vcf_clonality_candidates(
-            coding_vcf,
-            cn_result,
-            sample_id=sample_id,
-            is_coding=True,
-            allow_indels=True,
-            min_depth=min_depth,
-            min_alt=min_alt,
-            genome_build=genome_build,
-            tumor_sample=tumor_sample,
-            normal_sample=normal_sample,
-        )
-        for row in coding_rows:
-            if row.mutation_id not in selected:
-                selected[row.mutation_id] = row
-        coding_total = len(selected)
-
-    wgs_rows = read_vcf_clonality_candidates(
-        somatic_vcf,
+    validate_build(genome_build)
+    variants = merge_variants(
+        v
+        for path, coding in ((somatic_vcf, False), (coding_vcf, True))
+        if path
+        for v in read_variants(path, tumor_sample=tumor_sample, normal_sample=normal_sample, coding=coding)
+    )
+    estimate = estimate_purity(variants, cn_result, purity=purity, assay=assay, preservation=preservation)
+    all_rows = clonality_rows(
+        variants,
         cn_result,
+        estimate,
         sample_id=sample_id,
-        is_coding=False,
-        allow_indels=False,
+        genome_build=genome_build,
         min_depth=min_depth,
         min_alt=min_alt,
-        genome_build=genome_build,
-        tumor_sample=tumor_sample,
-        normal_sample=normal_sample,
     )
-
-    remaining_budget = max(0, max_variants - len(selected))
-    extra_by_chrom: dict[str, list[tuple[str, ClonalityRow]]] = defaultdict(list)
-    for row in wgs_rows:
-        if row.mutation_id in selected:
-            continue
-        chrom = row.mutation_id.split(":", 1)[0]
-        h = hashlib.sha256(row.mutation_id.encode("utf-8")).hexdigest()
-        extra_by_chrom[chrom].append((h, row))
-
-    total_extra = sum(len(v) for v in extra_by_chrom.values())
-    if remaining_budget > 0 and total_extra > 0:
-        if total_extra <= remaining_budget:
-            for bucket in extra_by_chrom.values():
-                for _, row in bucket:
-                    selected[row.mutation_id] = row
-        else:
-            chroms = sorted(extra_by_chrom)
-            quotas: dict[str, int] = {}
-            remainders: list[tuple[float, str]] = []
-            for c in chroms:
-                exact = (len(extra_by_chrom[c]) / total_extra) * remaining_budget
-                base = min(len(extra_by_chrom[c]), math.floor(exact))
-                quotas[c] = base
-                remainders.append((exact - base, c))
-            assigned = sum(quotas.values())
-            for _rem, c in sorted(remainders, key=lambda x: (-x[0], x[1])):
-                if assigned >= remaining_budget:
-                    break
-                if quotas[c] < len(extra_by_chrom[c]):
-                    quotas[c] += 1
-                    assigned += 1
-            for c in chroms:
-                bucket = sorted(extra_by_chrom[c], key=lambda item: (item[0], item[1].mutation_id))
-                for _, row in bucket[: quotas[c]]:
-                    selected[row.mutation_id] = row
-
-    ordered = tuple(selected[k] for k in sorted(selected))
-    coding_included = sum(1 for r in ordered if r.is_coding)
-    return ordered, coding_included, coding_total
+    rows = select_rows(all_rows, max_variants)
+    return rows, sum(r.is_coding for r in rows), sum(r.is_coding for r in all_rows)
 
 
 def check_clonality_fit_health(result: ClonalityResult) -> dict[str, Any]:
@@ -369,6 +224,15 @@ def fit_clonality(
     ClonalityResult
         Variational fit summary and per-variant posterior CCF assignments.
     """
+    if (
+        min(num_clusters, num_restarts, max_iters) < 1
+        or num_grid_points < 2
+        or precision <= 0
+        or dirichlet_alpha <= 0
+        or not 0 < error_rate < 0.5
+        or convergence_tol < 0
+    ):
+        raise ValueError("Invalid clonality grid, prior, error rate or iteration count")
     if not rows:
         raise ValueError("fit_clonality requires at least one ClonalityRow")
     if density not in ("binomial", "beta-binomial"):
@@ -387,6 +251,16 @@ def fit_clonality(
     sample_set: set[str] = set()
     is_coding_map: dict[str, bool] = {}
     for row in rows:
+        if row.sample_id in by_mut.get(row.mutation_id, {}):
+            raise ValueError(f"Duplicate mutation/sample pair {row.mutation_id}, {row.sample_id}")
+        if (
+            min(row.ref_counts, row.alt_counts, row.minor_cn) < 0
+            or row.ref_counts + row.alt_counts < 1
+            or row.normal_cn < 0
+            or row.major_cn < max(1, row.minor_cn)
+            or not 0 < row.purity <= 1
+        ):
+            raise ValueError(f"Invalid counts, CN or purity for {row.mutation_id}")
         sample_set.add(row.sample_id)
         by_mut.setdefault(row.mutation_id, {})[row.sample_id] = row
         is_coding_map[row.mutation_id] = is_coding_map.get(row.mutation_id, False) or row.is_coding
@@ -428,37 +302,24 @@ def fit_clonality(
 
     # Marginalize uniformly over allowed integer multiplicities m in 1..major_cn.
     log_lik = np.full((n_mut, n_samp, n_grid), -np.inf, dtype=np.float64)
-    if density == "beta-binomial":
-        bb_fn: Any = (
-            compile_clonality_kernel(sub_backend, beta_binomial_loglik_mult_f64)
-            if use_parakeet
-            else beta_binomial_loglik_mult_f64
-        )
-        for m in range(1, max_mult + 1):
-            ll_m = np.asarray(
-                bb_fn(ref_arr, alt_arr, norm_arr, tot_arr, pur_arr, err_arr, grid_3d, float(m), float(precision)),
-                dtype=np.float64,
-            )
-            valid = maj_arr >= float(m)
-            log_lik = np.logaddexp(log_lik, np.where(valid, ll_m, -np.inf))
-    else:
-        bn_fn: Any = (
-            compile_clonality_kernel(sub_backend, binomial_loglik_mult_f64)
-            if use_parakeet
-            else binomial_loglik_mult_f64
-        )
-        for m in range(1, max_mult + 1):
-            ll_m = np.asarray(
-                bn_fn(ref_arr, alt_arr, norm_arr, tot_arr, pur_arr, err_arr, grid_3d, float(m)),
-                dtype=np.float64,
-            )
-            valid = maj_arr >= float(m)
-            log_lik = np.logaddexp(log_lik, np.where(valid, ll_m, -np.inf))
-    log_lik = log_lik - np.log(maj_arr)
+    beta = density == "beta-binomial"
+    fn = beta_binomial_loglik_mult_f64 if beta else binomial_loglik_mult_f64
+    kernel: Any = compile_clonality_kernel(sub_backend, fn) if use_parakeet else fn
+    observed = (ref_arr + alt_arr)[:, :, 0] > 0
+    # Only amplified observations incur work for higher multiplicities.
+    arrays = (ref_arr, alt_arr, norm_arr, tot_arr, pur_arr, err_arr)
+    for m in range(1, max_mult + 1):
+        valid = observed & (maj_arr[:, :, 0] >= m)
+        args = [np.ascontiguousarray(a[valid].reshape(-1, 1, 1)) for a in arrays]
+        extra = (float(precision),) if beta else ()
+        ll_m = np.asarray(kernel(*args, grid_3d, float(m), *extra), dtype=np.float64)
+        log_lik[valid] = np.logaddexp(log_lik[valid], ll_m.reshape(-1, n_grid))
+    log_lik -= np.log(maj_arr)
+    log_lik[~observed] = 0
     log_lik_flat = log_lik.reshape((n_mut, n_samp * n_grid))
 
     # Empirical MAP CCF per mutation for deterministic symmetry-breaking initialization.
-    map_idx = np.argmax(log_lik[:, 0, :], axis=1)
+    map_idx = np.argmax(log_lik.sum(axis=1), axis=1)
     map_ccf = grid_1d[map_idx]
 
     rng = np.random.default_rng(seed)
@@ -506,6 +367,15 @@ def fit_clonality(
             gamma = np.exp(g_logits - lse)
 
             elbo = float(np.sum(lse)) - float(np.sum(theta * np.log(np.maximum(theta, 1e-300))))
+            # q(pi) is Dirichlet, q(theta) has a uniform discrete prior.
+            kl = (
+                math.lgamma(float(alpha_k.sum()))
+                - sum(math.lgamma(float(a)) for a in alpha_k)
+                - math.lgamma(n_clust * dirichlet_alpha)
+                + n_clust * math.lgamma(dirichlet_alpha)
+                + float((alpha_k - dirichlet_alpha) @ log_pi)
+            )
+            elbo -= kl + n_clust * n_samp * math.log(n_grid)
             if it > 2 and abs(elbo - prev_elbo) <= convergence_tol * max(1.0, abs(prev_elbo)):
                 converged = True
                 prev_elbo = elbo
@@ -525,7 +395,7 @@ def fit_clonality(
     cluster_var_ccf = np.maximum(0.0, np.sum(best_theta * (grid_3d**2), axis=2) - cluster_mean_ccf**2)
     cluster_std_ccf = np.sqrt(cluster_var_ccf)
 
-    active_raw = sorted({int(c) for c in hard_cluster}, key=lambda k: -float(cluster_mean_ccf[k, 0]))
+    active_raw = sorted({int(c) for c in hard_cluster}, key=lambda k: -float(cluster_mean_ccf[k].mean()))
     canonical_map: dict[int, int] = {}
     canonical_reps: list[int] = []
     for k in active_raw:
@@ -544,6 +414,7 @@ def fit_clonality(
     # into their matching canonical cluster, then renormalize across canonical clusters.
     n_final = len(canonical_reps)
     merged_gamma = np.zeros((n_mut, n_final), dtype=np.float64)
+    pooled = np.zeros((n_final, n_samp, n_grid))
     for k in range(n_clust):
         target = canonical_map.get(k)
         if target is None and n_final > 0:
@@ -553,23 +424,29 @@ def fit_clonality(
                 target = best_rep
         if target is not None:
             merged_gamma[:, target] += best_gamma[:, k]
+            mass = best_gamma[:, k] @ observed
+            pooled[target] += mass[:, None] * best_theta[k]
+    total_mass = pooled.sum(axis=2, keepdims=True)
+    pooled = np.divide(pooled, total_mass, out=np.full_like(pooled, 1 / n_grid), where=total_mass > 0)
+    cluster_mean_ccf = pooled @ grid_1d
+    cluster_std_ccf = np.sqrt(np.maximum(0, pooled @ (grid_1d**2) - cluster_mean_ccf**2))
     row_sums = np.sum(merged_gamma, axis=1, keepdims=True)
     merged_gamma = np.where(row_sums > 0.0, merged_gamma / np.maximum(row_sums, 1e-12), 1.0 / max(1, n_final))
 
     variants: list[ClonalityVariantFit] = []
     for i, mid in enumerate(mut_ids):
-        orig_k = int(hard_cluster[i])
-        new_k = canonical_map[orig_k]
-        rep_k = canonical_reps[new_k]
+        new_k = int(merged_gamma[i].argmax())
         prob = float(merged_gamma[i, new_k])
         for j, sid in enumerate(sample_ids):
+            if not observed[i, j]:
+                continue
             variants.append(
                 ClonalityVariantFit(
                     mutation_id=mid,
                     sample_id=sid,
                     cluster_id=new_k,
-                    cellular_prevalence=round(float(cluster_mean_ccf[rep_k, j]), 4),
-                    cellular_prevalence_std=round(float(cluster_std_ccf[rep_k, j]), 4),
+                    cellular_prevalence=round(float(cluster_mean_ccf[new_k, j]), 4),
+                    cellular_prevalence_std=round(float(cluster_std_ccf[new_k, j]), 4),
                     cluster_assignment_prob=round(min(1.0, prob), 4),
                     is_coding=is_coding_map[mid],
                 )
@@ -589,6 +466,8 @@ def fit_clonality(
         wall_seconds=round(max(time.perf_counter() - t0, 1e-9), 6),
     )
     health = check_clonality_fit_health(result)
+    if sub_backend == "metal":
+        health["warnings"].append("Metal lacks float64 for clonality. Used NumPy.")
     result = ClonalityResult(
         variants=result.variants,
         elbo=result.elbo,
@@ -611,12 +490,12 @@ def write_clonality_tsv(result: ClonalityResult, path: str | Path) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
-        "mutation_id\tsample_id\tcluster_id\tcellular_prevalence\tcellular_prevalence_std\tcluster_assignment_prob"
+        "mutation_id\tsample_id\tcluster_id\tcellular_prevalence\tcellular_prevalence_std\tcluster_assignment_prob\tdna_ccf\tsource_tool"
     ]
     for v in result.variants:
         lines.append(
             f"{v.mutation_id}\t{v.sample_id}\t{v.cluster_id}\t"
-            f"{v.cellular_prevalence:.4f}\t{v.cellular_prevalence_std:.4f}\t{v.cluster_assignment_prob:.4f}"
+            f"{v.cellular_prevalence:.4f}\t{v.cellular_prevalence_std:.4f}\t{v.cluster_assignment_prob:.4f}\t{v.cellular_prevalence:.4f}\tflyby"
         )
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out

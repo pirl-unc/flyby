@@ -1,4 +1,4 @@
-"""Module entrypoint for ``python -m ponder``."""
+"""Module entrypoint for ``python -m flyby``."""
 
 from __future__ import annotations
 

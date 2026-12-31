@@ -95,7 +95,7 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         choices=("unknown", "fresh", "frozen", "ffpe"),
         help="Sample preparation for QC and noise modeling (default unknown).",
     )
-    p.add_argument("--backend", help="auto, numpy or parakeet:<target>")
+    p.add_argument("--backend", help="auto, numpy or parakeet:<target> (mps aliases metal)")
     p.add_argument("--reference-filename", "--reference", help="Indexed reference FASTA for CRAM and GC.")
     p.add_argument("--gene-bed", help="BED4 spans to add or override gene coordinates.")
     p.add_argument("--screen-yaml", help="Reuse evidence from a previous screen.")

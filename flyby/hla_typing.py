@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from functools import lru_cache
 from itertools import chain, product
 from pathlib import Path
 
@@ -114,12 +115,23 @@ def _best_pair(
     # pairs. Only break ties with at least three more exact read matches.
     hits = {}
     for allele in {name for pair in ties for name in pair}:
-        seq = references[allele]
+        seq = references[allele].upper()
         reverse = seq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
         hits[allele] = {i for i, word in enumerate(spans) if word in seq or word in reverse}
     scores = [len(set().union(*(hits[a] for a in pair))) for pair in ties]
     best_count = max(scores)
     return set.intersection(*(set(pair) for pair, n in zip(ties, scores, strict=True) if n > best_count - 3))
+
+
+@lru_cache(maxsize=8)
+def _reference_words(panel: tuple[tuple[str, str], ...], k: int) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
+    """Cache only reference content. Each allele is a list of indices into the locus dictionary."""
+    unique = [np.unique(np.asarray(encode_kmers_2bit(seq, k), dtype=np.uint64)) for _, seq in panel]
+    words = np.unique(np.concatenate(unique))
+    indices = tuple(np.searchsorted(words, row).astype(np.int32) for row in unique)
+    for array in (words, *indices):
+        array.flags.writeable = False
+    return words, indices
 
 
 def infer_hla_candidates(
@@ -135,14 +147,14 @@ def infer_hla_candidates(
     for allele in references:
         gene = allele.partition("*")[0] if allele.startswith("HLA-") and "*" in allele else normalize_allele(allele)[1]
         grouped[gene].append(allele)
-    words: dict[str, set[int]] = {}
+    indexes = {}
     shared: set[int] = set()
     relevant: set[int] = set()
     for gene, alleles in grouped.items():
-        keys = {code for a in alleles for code in encode_kmers_2bit(references[a], k)}
+        indexes[gene] = _reference_words(tuple((a, references[a]) for a in alleles), k)
+        keys = set(indexes[gene][0].tolist())
         shared.update(keys & relevant)
         relevant.update(keys)
-        words[gene] = keys
     observed: Counter[int] = Counter()
     spans: list[str] = []
     for seq in sequences:
@@ -156,29 +168,36 @@ def infer_hla_candidates(
     for gene, alleles in grouped.items():
         # A Python integer serves as a compact set of observed words. Pair unions
         # and counts then run in native code without allocating a pair matrix.
-        locus = words[gene] - shared
+        keys, indices = indexes[gene]
+        words = keys.tolist()
+        locus = set(words) - shared
         depths = [observed[w] for w in locus if observed[w] >= min_reads]
         if not depths:
             continue
         # At high coverage, recurrent errors also clear a fixed read floor.
         threshold = max(min_reads, 0.10 * float(np.quantile(depths, 0.95)))
         solid = {w for w in locus if observed[w] >= threshold}
-        supported = solid
         full_length = max(len(references[a]) for a in alleles)
-        if len(supported) < 3:
+        if len(solid) < 3:
             continue
-        bits = {word: 1 << i for i, word in enumerate(supported)}
+        # Map solid words to consecutive bit positions. A separate sentinel
+        # excludes cross-locus words from both evidence and missing counts.
+        positions = {word: i for i, word in enumerate(solid)}
+        codes = np.array([positions.get(w, -2 if w in shared else -1) for w in words], dtype=np.int32)
+        bits = np.zeros(len(solid), dtype=bool)
         matches: dict[int, list[str]] = defaultdict(list)
         missing: dict[int, int] = {}
-        for allele in alleles:
-            unique = set(encode_kmers_2bit(references[allele], k))
-            hits = unique.intersection(supported)
-            if len(hits) < 3:
+        for allele, index in zip(alleles, indices, strict=True):
+            row = codes[index]
+            hits = row[row >= 0]
+            if hits.size < 3:
                 continue
-            mask = sum(bits[word] for word in hits)
+            bits.fill(False)
+            bits[hits] = True
+            mask = int.from_bytes(np.packbits(bits, bitorder="little").tobytes(), "little")
             # Penalize missing sequence as well as unsupported words so that a
             # truncated entry cannot win by omitting the uncovered exons.
-            absent = len(unique.difference(shared, solid)) + max(0, full_length - len(references[allele]))
+            absent = int(np.count_nonzero(row == -1)) + max(0, full_length - len(references[allele]))
             if mask not in missing or absent < missing[mask]:
                 matches[mask] = []
                 missing[mask] = absent

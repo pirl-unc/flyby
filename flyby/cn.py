@@ -91,9 +91,13 @@ def resolve_array_backend(requested: str = "auto") -> str:
             return "numpy"
         if requested.startswith("parakeet:"):
             sub = requested.split(":", 1)[1]
+            if sub == "mps":
+                sub = "metal"
             if avail.get(sub) != "ok":
-                raise RuntimeError(f"Parakeet backend {sub!r} is unavailable: {avail.get(sub)}")
-            return requested
+                reason = avail.get(sub) or "unknown backend"
+                hint = " Check the Metal device and install parakeet[metal]." if sub == "metal" else ""
+                raise RuntimeError(f"Parakeet backend {sub!r} is unavailable: {reason}.{hint}")
+            return f"parakeet:{sub}"
         for candidate in ("cuda", "openmp", "gcd", "threads", "c", "metal"):
             if avail.get(candidate) == "ok":
                 return f"parakeet:{candidate}"

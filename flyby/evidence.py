@@ -93,16 +93,19 @@ class SegmentIndex:
             self.by_chrom[s.chrom].append(s)
         for group in self.by_chrom.values():
             group.sort(key=lambda s: s.start)
+        self.starts = {c: [s.start for s in group] for c, group in self.by_chrom.items()}
 
     def find(self, v: Variant) -> CopyNumberSegment | None:
-        group = self.by_chrom.get(v.chrom, [])
-        i = bisect_right(group, v.pos - 1, key=lambda s: s.start) - 1
+        group = self.by_chrom.get(v.chrom)
+        if not group:
+            return None
+        i = bisect_right(self.starts[v.chrom], v.pos - 1) - 1
         return group[i] if i >= 0 and group[i].end >= v.pos else None
 
 
 def mutation_context(v: Variant, index: SegmentIndex, sex: str, build: str) -> tuple[int, int, int, str]:
     seg = index.find(v)
-    normal = normal_cn_for_interval(v.chrom, v.pos - 1, v.pos, sex, build)
+    normal = 2 if v.chrom in AUTOSOMES else normal_cn_for_interval(v.chrom, v.pos - 1, v.pos, sex, build)
     if seg:
         return normal, seg.cn_major, seg.cn_minor, "segment"
     return normal, 1, int(normal == 2), "assumed_normal_cn"
@@ -141,6 +144,8 @@ def exclusion(
     if (v.depth or 0) < min_depth or (v.alt_count or 0) < min_alt:
         return "insufficient_counts"
     ceiling = purity * (major if major is not None else (total + 1) // 2) / (purity * total + (1 - purity) * normal)
+    if v.vaf <= ceiling + 0.01:
+        return ""
     tolerance = 3 * math.sqrt(ceiling * (1 - ceiling) / max(1, v.depth or 0))
     if v.vaf > ceiling + max(0.01, tolerance):
         return "vaf_cn_conflict"

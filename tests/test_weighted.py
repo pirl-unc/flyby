@@ -45,3 +45,13 @@ def test_large_sparse_multi_sample_rows_are_not_collapsed():
         clonality.fit_clonality(rows + rows[:1], backend="numpy")
     with pytest.raises(ValueError, match="Invalid"):
         clonality.fit_clonality(rows, precision=float("nan"))
+
+
+def test_weighted_fit_keeps_flags_per_allele_and_detects_single_sample_duplicates():
+    rows = [ClonalityRow(str(i), "primary", 28, 12, 2, 1, 1, 0.8, i % 2 == 0) for i in range(256)]
+    result = clonality.fit_clonality(rows, num_clusters=2, num_restarts=1, backend="numpy")
+    assert len(result.variants) == 256
+    assert result.coding_variants_included == 128
+    assert all(v.is_coding == (int(v.mutation_id) % 2 == 0) for v in result.variants)
+    with pytest.raises(ValueError, match="Duplicate"):
+        clonality.fit_clonality(rows + rows[:1], backend="numpy")

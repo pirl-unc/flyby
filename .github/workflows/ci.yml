@@ -29,6 +29,13 @@ jobs:
         run: ./lint.sh
       - name: Run tests
         run: ./test.sh
+      - name: Check synthetic ground truth across four purity levels
+        if: matrix.python-version == '3.12'
+        env:
+          OMP_NUM_THREADS: "2"
+          PARAKEET_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "2"
+        run: python -W error:multiple_iterators benchmarks/check_synthetic.py --seeds 4
       - name: Measure integrated WGS and compare NumPy outputs
         if: matrix.python-version == '3.12'
         env:

@@ -328,6 +328,8 @@ def _observed_allele(pr: Any, v: Variant) -> str | None:
 # Filter before htslib merges overlapping mates. Otherwise a discarded supplementary
 # alignment can absorb the primary read's base quality and erase the whole fragment.
 _PILEUP_OPTIONS: dict[str, Any] = {
+    # Windows are consumed sequentially. CRAM cannot reopen an iterator for each one.
+    "multiple_iterators": False,
     "stepper": "samtools",
     "flag_filter": 0xF04,
     "ignore_orphans": False,

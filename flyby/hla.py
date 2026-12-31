@@ -46,24 +46,44 @@ _BASE_TO_2BIT: dict[int, int] = {
 _COMPILED_KMER_KERNEL: dict[str, Any] = {}
 
 
-@lru_cache(maxsize=32768)
-def normalize_allele(allele: str) -> tuple[str, str]:
-    """Normalize an MHC allele name via ``mhcgnomes`` to ``(two_field_allele, gene_name)``."""
+@lru_cache(maxsize=65536)
+def _allele_names(allele: str) -> tuple[str, str, str]:
+    """Keep the reference name separate from the two-field reporting name."""
     parsed = mhcgnomes.parse(allele, raise_on_error=False)
     if not isinstance(parsed, mhcgnomes.Allele):
         raise ValueError(f"Unrecognized MHC allele {allele!r}")
+    full = parsed.to_string()
     if len(parsed.allele_fields) > 2:
         parsed = parsed.restrict_allele_fields(2)
     gene_str = parsed.gene.to_string() if parsed.gene is not None else parsed.gene_name
-    return parsed.to_string(), gene_str
+    return full, parsed.to_string(), gene_str
+
+
+def normalize_allele(allele: str) -> tuple[str, str]:
+    """Normalize an MHC allele name via ``mhcgnomes`` to ``(two_field_allele, gene_name)``."""
+    _, name, gene = _allele_names(allele)
+    return name, gene
+
+
+def _counting_panel(references: Mapping[str, str]) -> dict[str, str]:
+    """Give all templates for a typed two-field allele one vote per word.
+
+    Both encoders discard words containing N, so no word crosses a template boundary.
+    This representation is only for counting after typing.
+    """
+    groups: dict[str, dict[str, None]] = {}
+    for name, seq in references.items():
+        groups.setdefault(normalize_allele(name)[0], {})[seq] = None
+    return {name: "N".join(seqs) for name, seqs in groups.items()}
 
 
 def fetch_imgt_hla_fasta(release: str = IMGT_HLA_RELEASE, *, genomic: bool = False) -> Path:
     """Download and cache the genomic or spliced IPD-IMGT/HLA reference via ``datacache``."""
-    kind = "gen" if genomic else "nuc"
-    url = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{release}/fasta/hla_{kind}.fasta"
-    filename = f"imgt_hla_{release}_hla_{kind}.fasta"
-    return Path(datacache.fetch_file(url, filename=filename, subdir="flyby"))
+    name = "hla_gen.fasta" if genomic else "hla_nuc.fasta"
+    url = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{release}/fasta/{name}"
+    if genomic:
+        url += ".zip"
+    return Path(datacache.fetch_file(url, filename=f"imgt_hla_{release}_{name}", subdir="flyby", decompress=genomic))
 
 
 _BASE_LOOKUP = np.array([_BASE_TO_2BIT.get(i, 4) for i in range(256)], dtype=np.uint8)
@@ -182,6 +202,12 @@ def count_allele_reads_from_sequences(
     """
     if not 1 <= k <= 31 or min_hits_per_read < 1:
         raise ValueError("Expected positive min_hits_per_read and k in [1, 31]")
+    # A two-field FASTA selection can include multiple nucleotide templates.
+    # Keep the original keys for generic counters and already unique panels.
+    if any("*" in name and name.count(":") >= 2 for name in allele_sequences):
+        grouped = _counting_panel(allele_sequences)
+        if len(grouped) < len(allele_sequences):
+            allele_sequences = grouped
     resolved = resolve_array_backend(backend)
     if k == 21 and len(allele_sequences) == 2 and resolved.startswith("parakeet:"):
         from ._hla_kernel import count_pair

@@ -473,7 +473,11 @@ def profile_hla(
 
     if variants is None:
         variants = tuple(read_variants(somatic_vcf)) if somatic_vcf is not None else ()
-    somatic_by_gene = variants_by_gene(variants, genome_build, gene_intervals)
+    # A measured zero cannot establish a damaging tumor event. Keep sites-only
+    # annotations eligible when no allelic measurement is available.
+    somatic_by_gene = variants_by_gene(
+        [v for v in variants if not v.has_zero_tumor_support], genome_build, gene_intervals
+    )
     normal_supported = {v.mutation_id for v in variants if (v.normal_vaf or 0) >= MAX_NORMAL_VAF}
     transcribed = {v.mutation_id for v in variants if (v.rna_alt or 0) >= 2}
     if any(n < 0 for counts in (dna_counts, normal_dna_counts, rna_counts) for n in (counts or {}).values()):
@@ -550,7 +554,11 @@ def profile_hla(
 
             # Normalize tumor DNA allelic fraction against matched-normal baseline if available.
             adj_d_frac = d_frac
-            if d_frac is not None and nd_frac is not None and 0.05 < nd_frac < 0.95:
+            skewed_normal = nd_frac is not None and not 0.05 < nd_frac < 0.95
+            if skewed_normal:
+                # The assay may be dropping this allele in both specimens.
+                adj_d_frac = None
+            elif d_frac is not None and nd_frac is not None:
                 adj_d_frac = d_frac * (1 - nd_frac) / (d_frac * (1 - nd_frac) + (1 - d_frac) * nd_frac)
 
             allele_cn: float | None = None
@@ -562,6 +570,8 @@ def profile_hla(
             status = "intact"
             note_parts: list[str] = []
 
+            if skewed_normal:
+                note_parts.append("unreliable_normal_allele_balance")
             if inferred:
                 note_parts.append("provisional_reference_match")
             if g_svs or g_muts:
@@ -584,6 +594,8 @@ def profile_hla(
             elif r_frac is not None and r_frac < silenced_rna_fraction_threshold:
                 status = "silenced_rna"
                 note_parts.append("relative_rna_depletion")
+            elif skewed_normal and not rna_ok:
+                status = "unassessed"
             elif not dna_ok and not rna_ok:
                 status = "unassessed"
                 note_parts.append("insufficient_allelic_support")

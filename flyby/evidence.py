@@ -155,11 +155,12 @@ def clonality_rows(
     genome_build: str,
     min_depth: int = 15,
     min_alt: int = 2,
+    inferred_sex: str | None = None,
 ) -> list[ClonalityRow]:
     """Keep all count-supported SNVs and indels by default."""
     rows = []
     index = SegmentIndex(cn)
-    sex = cn.inferred_sex if cn else "unknown"
+    sex = cn.inferred_sex if cn else inferred_sex or "unknown"
     for v in variants:
         normal, major, minor, _ = mutation_context(v, index, sex, genome_build)
         if exclusion(
@@ -186,14 +187,14 @@ def clonality_rows(
 def mutation_table(profile: TumorProfile):
     """Yield every passing variant with fit, exclusion reason and sensitivity to purity and multiplicity."""
     index = SegmentIndex(profile.cn)
-    sex = profile.cn.inferred_sex if profile.cn else "unknown"
+    settings = profile.metadata.get("settings", {})
+    sex = profile.cn.inferred_sex if profile.cn else settings.get("inferred_sex") or "unknown"
     fits = {x.mutation_id: x for x in profile.clonality.variants} if profile.clonality else {}
     p = profile.purity
     for v in profile.mutations:
         normal, major, minor, source = mutation_context(v, index, sex, profile.genome_build)
         total = major + minor
         fit = fits.get(v.mutation_id)
-        settings = profile.metadata.get("settings", {})
         reason = exclusion(
             v,
             normal,

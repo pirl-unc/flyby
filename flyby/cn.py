@@ -601,6 +601,10 @@ def profile_cn(
         and ploidy_grid_points >= 1
     ):
         raise ValueError("Invalid CN grid or minimum segment size")
+    if purity_grid_points == 1 and min_purity != max_purity:
+        raise ValueError("Use at least two purity grid points, or set a fixed purity")
+    if rna_purity_weight == 0:
+        rna_purity_prior = None
     if rna_purity_prior is not None and not 0 < rna_purity_prior <= 1:
         raise ValueError("RNA purity prior must be in (0, 1]")
     if segmentation_penalty is None:
@@ -760,7 +764,7 @@ def profile_cn(
             loss_mat += penalty
             somatic_anchored = True
 
-    if rna_purity_prior is not None and 0.0 < rna_purity_prior <= 1.0:
+    if rna_purity_prior is not None:
         loss_mat = loss_mat + rna_purity_weight * ((p_vals[:, None] - float(rna_purity_prior)) ** 2)
 
     # Envelope over near-optimal solutions including distinct ploidy modes.
@@ -775,7 +779,7 @@ def profile_cn(
         and assay != "panel"
     )
     best_i, best_j = divmod(int(np.argmin(loss_mat)), len(q_vals))
-    if purity_grid_points == 1:
+    if min_purity == max_purity:
         identifiable = True
     if not identifiable and not somatic_anchored and rna_purity_prior is None:
         # Tie-break on a pure-sample scaling for relative CN only. Do not report this as a purity estimate.

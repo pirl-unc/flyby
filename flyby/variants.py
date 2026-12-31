@@ -111,9 +111,14 @@ def annotated_effects(
 
 
 def read_variants(
-    path: str | Path, *, tumor_sample: str | None = None, normal_sample: str | None = None, coding: bool = False
+    path: str | Path,
+    *,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
+    coding: bool = False,
+    shared_rna_sample: str | None = None,
 ) -> Iterable[Variant]:
-    """Stream passing small variants, including sites-only VCFs and variants without AD."""
+    """Stream passing ALTs. In a shared DNA/RNA VCF require tumor-specific evidence for each ALT."""
     tumor = normal = None
     csq: list[str] = []
     names: list[str] = []
@@ -125,7 +130,7 @@ def read_variants(
             if line.startswith("#CHROM"):
                 header = True
                 names = line.rstrip("\r\n").split("\t")[9:]
-                if not names and (normal_sample or tumor_sample):
+                if not names and (normal_sample or tumor_sample or shared_rna_sample):
                     raise ValueError("No samples in sites-only VCF")
                 if names:
                     tumor = resolve_tumor_sample_column(names, tumor_sample=tumor_sample, normal_sample=normal_sample)
@@ -141,6 +146,13 @@ def read_variants(
                             normal = controls[0]
                     if normal == tumor:
                         raise ValueError("Tumor and normal samples must differ")
+                    if shared_rna_sample is not None:
+                        if shared_rna_sample not in names:
+                            raise ValueError(
+                                f"Missing VCF sample {shared_rna_sample!r}. Available samples: {', '.join(names)}"
+                            )
+                        if names.index(shared_rna_sample) in (tumor, normal):
+                            raise ValueError("Select distinct tumor, normal and RNA sample columns in the shared VCF")
             if line.startswith("#") or not line.strip():
                 continue
             cols = line.rstrip("\r\n").split("\t")
@@ -153,6 +165,12 @@ def read_variants(
                 continue
             info = parse_info_map(raw)
             fmt = cols[8].split(":") if len(cols) > 8 else []
+            called = set()
+            if shared_rna_sample is not None and tumor is not None and "GT" in fmt:
+                sample = cols[9 + tumor].split(":")
+                gt_index = fmt.index("GT")
+                if gt_index < len(sample):
+                    called = set(re.split(r"[/|]", sample[gt_index])) - {".", ""}
             for i, alt in enumerate(alts.split(","), 1):
                 if ref.upper() == alt.upper() or not re.fullmatch("[ACGTN]+", alt, re.I):
                     continue
@@ -163,6 +181,13 @@ def read_variants(
                 else:
                     d, a, v = allele_counts(fmt, cols[9 + tumor], i) if tumor is not None else (None, None, None)
                     nd, na, _ = allele_counts(fmt, cols[9 + normal], i) if normal is not None else (None, None, None)
+                if shared_rna_sample is not None:
+                    # PASS describes the union of samples. Keep unmeasured genotype calls,
+                    # but never promote an RNA observation to a somatic DNA event.
+                    if called and str(i) not in called:
+                        continue
+                    if (d and a == 0) or (not called and not (a or v)):
+                        continue
                 if v is None and tumor is None:
                     # INFO/AF can be a population frequency. Only use explicitly labelled tumor fractions.
                     fracs = info.get("TUMOR_VAF", info.get("VAF", "")).split(",")
@@ -209,7 +234,9 @@ def merge_variants(records: Iterable[Variant]) -> tuple[Variant, ...]:
         if prior:
             normal = max((prior, v), key=lambda x: (x.normal_alt is not None, x.normal_depth or 0))
             rna = max((prior, v), key=lambda x: (x.rna_alt is not None, x.rna_depth or 0))
-            base = prior if (prior.depth or 0, prior.vaf is not None) >= (v.depth or 0, v.vaf is not None) else v
+            # Preserve a measured pair together. A deeper annotation-only row
+            # must not replace counts, or replace a measured fraction with None.
+            base = max((prior, v), key=lambda x: (x.vaf is not None, x.alt_count is not None, x.depth or 0))
             v = replace(
                 base,
                 coding=prior.coding or v.coding,

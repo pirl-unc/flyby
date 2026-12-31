@@ -54,6 +54,11 @@ class Variant:
         return len(self.ref) == len(self.alt) == 1
 
     @property
+    def has_zero_tumor_support(self) -> bool:
+        """Distinguish measured absence from a sites-only call."""
+        return self.alt_count == 0 or self.vaf == 0
+
+    @property
     def usable(self) -> bool:
         return (self.depth or 0) >= 15 and (self.alt_count or 0) >= 2 and self.vaf is not None
 
@@ -211,6 +216,7 @@ class SvEvent:
     is_unmated: bool = False
     normal_support: int | None = None
     normal_vaf: float | None = None
+    mate_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

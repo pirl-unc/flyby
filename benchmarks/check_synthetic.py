@@ -19,7 +19,7 @@ from scipy.sparse import coo_matrix
 import flyby as f
 from flyby import references
 from flyby.hla import count_allele_reads_from_sequences
-from flyby.reads import alignment_depth
+from flyby.reads import alignment_depth, candidate_cell_snvs
 
 
 def dna(seed):
@@ -158,6 +158,8 @@ def reads(root, seed):
             for j in range(25):
                 r = pysam.AlignedSegment()
                 r.query_name = f"r{i}_{j}"
+                r.set_tag("CB", f"cell{j % 12}")
+                r.set_tag("UB", f"umi{j}")
                 r.reference_id = 0
                 r.reference_start = i * stride
                 alt = rng.random() < 0.4
@@ -191,6 +193,10 @@ def reads(root, seed):
     for source in (path, cram):
         assert f.pileup_counts(source, snvs, reference_filename=ref)["bulk"] == truth
         assert alignment_depth(source, bin_size=53, reference_filename=ref) == expected
+    cells = {f"cell{j}" for j in range(12)}
+    (root / "barcodes.txt").write_text("\n".join(sorted(cells)) + "\n")
+    candidates = candidate_cell_snvs(path, ref, cells)
+    assert candidates and candidates == candidate_cell_snvs(cram, ref, cells)
     marker = "".join(rng.choice(list("ACGT"), 80))
     rev = marker.translate(str.maketrans("ACTG", "TGAC"))[::-1]
     (root / "marker.fa").write_text(">spike\n" + marker + "\n")

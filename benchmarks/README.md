@@ -4,10 +4,16 @@ Run these from an installed checkout. An editable install of `.[all,dev]` exerci
 the optional accelerators. Use the same CPU, thread settings and reference data
 for both sides of a comparison. Report system load and cold-start time separately.
 
+See [measured results and limits for 0.2.20](../docs/performance.md).
+
 ## Integrated analysis
 
 ```sh
-OMP_NUM_THREADS=4 PARAKEET_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4 python benchmarks/integrated.py
+export PYTHONPATH="$PWD"
+export OMP_NUM_THREADS=4 PARAKEET_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4
+python benchmarks/integrated.py --check-targets
+python benchmarks/integrated.py --variants 500
+python -m benchmarks.variant_io
 ```
 
 The default workload has 42,426 generated SNVs in a gzipped VCF, 163 supplied
@@ -20,7 +26,17 @@ uses a fresh temporary directory. The script prints the first full call,
 five warm repeats summarized by median and range, nested stage times, the
 actual fit backend and process peak RSS including validation. The fit stage
 is included in mutation processing. The script checks the default backend
-against NumPy and compares report filenames and tabular headers.
+against NumPy with scalar VCF parsing and compares the mutations, per-sample
+posteriors, fit diagnostics, report filenames and tabular headers. Omit
+`--check-targets` to measure on a different host without enforcing those
+times. The check requires five or more repeats and at least 40,000 merged
+mutations. The smaller workload is a separate control.
+
+The variant I/O command requires PyArrow. It times decompression, reading,
+merging (unique and repeated), constructing tuples or nullable batches, and
+writing both TSV formats. The benchmark reads every row back and checks
+column order and values, allowing the two boolean spellings. Its standalone
+writer timings include construction.
 
 To benchmark real local evidence, pass `--inputs DIR`. Place the matched
 `somatic.vcf.gz`, `sv.vcf.gz`, `gene-expression.tsv`, `tumor_state.yaml` and
@@ -28,6 +44,29 @@ To benchmark real local evidence, pass `--inputs DIR`. Place the matched
 Flyby run with identifiable CN purity. The local path assumes a single
 specimen and uses the supplied segments and typed HLA counts.
 No raw alignment I/O or blind typing runs in either integrated workload.
+
+## Offline alignment and depth inputs
+
+Use a new output directory. With the same environment and the BAM and
+single-cell extras installed, this builds deterministic target bins,
+reference FASTA, VCF sites, barcode list and indexed BAM and CRAM files.
+It checks the two formats against primary read counts and each other.
+The simulated single alignment is replayed in both roles to exercise paired
+access. The full-file scan reads 625 alignments.
+
+```sh
+python -m benchmarks.raw_fixture out/inputs
+for assay in wes wgs; do
+  python benchmarks/depth.py --bins "out/inputs/$assay.json" --assay "$assay" --repeats 5
+done
+for format in bam cram; do
+  file="out/inputs/reads.$format"
+  python benchmarks/reads.py "$file" --normal "$file" --reference out/inputs/ref.fa \
+    --germline out/inputs/sites.vcf --sites out/inputs/sites.vcf --targets out/inputs/targets.bed \
+    --barcodes out/inputs/barcodes.txt --repeats 5
+  python benchmarks/reads.py "$file" --reference out/inputs/ref.fa --repeats 5
+done
+```
 
 ## Separate measurements
 
@@ -50,6 +89,13 @@ file of cell barcodes via `--barcodes` with a FASTA reference for single-cell
 discovery. Omitting targets runs depth over the whole alignment. The script
 counts htslib fetch and pileup requests, not physical disk seeks. Use the HLA
 benchmark separately to isolate locus extraction and typing.
+
+For a separate timing of the public analysis on matched alignments, add
+`--profile-assay wes` (or `wgs` or `panel`). Supply distinct tumor and normal
+files, or omit both `--normal` and `--germline` for tumor-only analysis. This
+runs before the individual stages. It enables depth, uses `--sites` as the
+somatic input, and excludes blind typing, barcodes and report writing. Use
+a real somatic call set if interpreting any results.
 
 ## Simulated correctness checks
 

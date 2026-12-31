@@ -538,6 +538,38 @@ def _pool_targets(items: list[tuple[DepthBin, float]], window: int) -> list[tupl
     return pooled
 
 
+def _segmentation_groups(valid_bins: Sequence[DepthBin], norm_log2r: Sequence[float], genome_build: str):
+    """Keep input chromosome order and separate pseudoautosomal boundaries."""
+    # Group bins by canonical chromosome, keeping PAR and non-PAR intervals separate on chrX/chrY.
+    by_chrom: dict[str, list[tuple[DepthBin, float]]] = {}
+    for b, lr in zip(valid_bins, norm_log2r, strict=True):
+        by_chrom.setdefault(canonical_chrom(b.chrom), []).append((b, lr))
+
+    # Keep PAR1 and PAR2 separate even when the capture panel omits the intervening sequence.
+    regions = GRCH38_PAR_REGIONS if genome_build == "GRCh38" else GRCH37_PAR_REGIONS
+
+    def group_key(item: tuple[DepthBin, float]) -> tuple[str, bool, int]:
+        b = item[0]
+        cc = canonical_chrom(b.chrom)
+        if cc not in regions:
+            return cc, False, 0
+        par = is_par_interval(cc, b.start, b.end, genome_build=genome_build)
+        region = sum(b.start + b.end >= 2 * boundary for pair in regions.get(cc, ()) for boundary in pair)
+        return cc, par, region
+
+    for cc, pairs in by_chrom.items():
+        pairs.sort(key=lambda item: item[0].start)
+        if any(b[0].start < a[0].end for a, b in itertools.pairwise(pairs)):
+            raise ValueError(f"Overlapping depth bins on {cc}")
+        if cc not in regions:
+            # Autosomes already form a single group. Avoid copying and
+            # reclassifying every capture target before pooling.
+            yield cc, False, pairs
+        else:
+            for (_, par, _), group in itertools.groupby(pairs, key=group_key):
+                yield cc, par, list(group)
+
+
 def profile_cn(
     bins: Sequence[DepthBin],
     *,
@@ -662,32 +694,8 @@ def profile_cn(
             sv_by_chrom[cc] = pos_list
             sv_hints_used += len(pos_list)
 
-    # Group bins by canonical chromosome, keeping PAR and non-PAR intervals separate on chrX/chrY.
-    by_chrom: dict[str, list[tuple[DepthBin, float]]] = {}
-    for b, lr in zip(valid_bins, norm_log2r, strict=True):
-        by_chrom.setdefault(canonical_chrom(b.chrom), []).append((b, lr))
-
-    # Keep PAR1 and PAR2 separate even when the capture panel omits the intervening sequence.
-    regions = GRCH38_PAR_REGIONS if genome_build == "GRCh38" else GRCH37_PAR_REGIONS
-
-    def group_key(item: tuple[DepthBin, float]) -> tuple[str, bool, int]:
-        b = item[0]
-        cc = canonical_chrom(b.chrom)
-        if cc not in regions:
-            return cc, False, 0
-        par = is_par_interval(cc, b.start, b.end, genome_build=genome_build)
-        region = sum(b.start + b.end >= 2 * boundary for pair in regions.get(cc, ()) for boundary in pair)
-        return cc, par, region
-
-    ordered = []
-    for cc, pairs in by_chrom.items():
-        pairs.sort(key=lambda item: item[0].start)
-        if any(b[0].start < a[0].end for a, b in itertools.pairwise(pairs)):
-            raise ValueError(f"Overlapping depth bins on {cc}")
-        ordered.extend(pairs)
     raw_segments: list[tuple[str, int, int, float, float | None, int, bool]] = []
-    for (cc, par_flag, _), group in itertools.groupby(ordered, key=group_key):
-        items = list(group)
+    for cc, par_flag, items in _segmentation_groups(valid_bins, norm_log2r, genome_build):
         if pool:
             items = _pool_targets(items, wes_window_bp)
         grp_bins = [b for b, _ in items]

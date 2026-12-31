@@ -1,7 +1,9 @@
 """Time indexed BAM/CRAM or precomputed depth without mixing I/O and CN fitting."""
 
 import argparse
+import resource
 import statistics
+import sys
 import time
 from collections import Counter
 from unittest.mock import patch
@@ -29,7 +31,8 @@ def main():
         if args.bins
         else depth_from_bams(args.tumor, args.normal, targets=args.targets, reference_filename=args.reference)
     )
-    print(f"load={time.perf_counter() - start:.4f}s bins={len(bins)}")
+    load = time.perf_counter() - start
+    print(f"load={load:.4f}s bins={len(bins)}")
     reference = cn.profile_cn(bins, assay=args.assay, backend="numpy")
     times = []
 
@@ -43,7 +46,20 @@ def main():
         return wrapped
 
     stages = ("gc_normalize_log2_ratios", "_pool_targets", "segment_chromosome_bins", "infer_sex_karyotype")
-    with patch.multiple(cn, **{name: timed(getattr(cn, name)) for name in stages}):
+    compile_grid = cn.compile_cn_kernel
+
+    def instrument_grid(*a, **kw):
+        kernel = compile_grid(*a, **kw)
+
+        def wrapped(*args):
+            start = time.perf_counter()
+            result = kernel(*args)
+            totals["grid"] += time.perf_counter() - start
+            return result
+
+        return wrapped
+
+    with patch.multiple(cn, compile_cn_kernel=instrument_grid, **{name: timed(getattr(cn, name)) for name in stages}):
         for _ in range(args.repeats + 1):
             totals = Counter()
             start = time.perf_counter()
@@ -53,7 +69,12 @@ def main():
             for key in ("segments", "ploidy", "purity", "purity_range", "inferred_sex", "wgd"):
                 if getattr(result, key) != getattr(reference, key):
                     raise RuntimeError(f"Backend mismatch in {key}")
-    print(result.backend_used, "first", dict(times[0]))
+    if "grid" in times[0]:
+        stages += ("grid",)
+    print(result.backend_used, "first", dict(times[0]), "segments", len(result.segments))
+    print("load plus first", round(load + times[0]["total"], 5))
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    print("peak MiB including validation", round(rss / (2**20 if sys.platform == "darwin" else 1024), 1))
     print("warm medians", {name: statistics.median(t[name] for t in times[1:]) for name in (*stages, "total")})
 
 

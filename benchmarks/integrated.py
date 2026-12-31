@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 import platform
+import re
 import resource
 import statistics
 import sys
@@ -19,7 +20,7 @@ from unittest.mock import patch
 import numpy as np
 
 import flyby
-from flyby import pipeline
+from flyby import pipeline, variants
 from flyby.models import CopyNumberResult, CopyNumberSegment, ScreenResult, SvEvent
 
 
@@ -82,13 +83,16 @@ def local_inputs(folder):
     )
 
 
-def measure(inputs, root, repeats):
+def measure(inputs, root, repeats, *, check_targets=False):
     stages = (
         "_somatic_calls",
         "_copy_number",
         "contextualize_rna",
         "_fit_mutations",
         "fit_clonality",
+        "clonality_rows",
+        "merge_variants",
+        "parse_sv_vcf",
         "annotate_svs",
         "profile_hla",
         "write_profile",
@@ -117,6 +121,8 @@ def measure(inputs, root, repeats):
             row["analysis"] = time.perf_counter() - start
             if not analysis.clonality or not profile.clonality:
                 raise RuntimeError("Benchmark requires eligible variants and identifiable CN purity")
+            if check_targets and len(profile.mutations) < 40_000:
+                raise RuntimeError("Performance targets require at least 40,000 merged mutations")
             if analysis.clonality.variants != profile.clonality.variants:
                 raise RuntimeError("Inconsistent fits with and without output")
             runs.append(row)
@@ -130,12 +136,21 @@ def measure(inputs, root, repeats):
                     len(profile.mutations),
                     "fit",
                     len(profile.clonality.variants),
+                    "health",
+                    profile.clonality.fit_health,
                     flush=True,
                 )
             del analysis
             if i < repeats:
                 del profile
-    ref = flyby.run(**inputs, backend="numpy", output_dir=root / "reference")
+    # Disable both the compiled backend and the batched AD parser for the oracle.
+    with patch.object(variants, "_SIMPLE_AD", re.compile(r"(?!)")):
+        ref = flyby.run(**inputs, backend="numpy", output_dir=root / "reference")
+    for field in ("converged", "iterations", "fit_health", "active_clusters"):
+        if getattr(ref.clonality, field) != getattr(profile.clonality, field):
+            raise RuntimeError(f"Fit mismatch in {field}")
+    if not np.isclose(ref.clonality.elbo, profile.clonality.elbo, atol=1e-4, rtol=1e-10):
+        raise RuntimeError("ELBO mismatch against NumPy")
     if ref.mutations != profile.mutations or ref.clonality.variants != profile.clonality.variants:
         raise RuntimeError("Variation in mutation data or posterior output against NumPy")
 
@@ -168,6 +183,7 @@ def measure(inputs, root, repeats):
     )
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     print("peak MiB including validation", round(rss / (2**20 if sys.platform == "darwin" else 1024), 1))
+    return {stage: statistics.median(r[stage] for r in runs[1:]) for stage in ("analysis", "including_reports")}
 
 
 if __name__ == "__main__":
@@ -175,7 +191,10 @@ if __name__ == "__main__":
     parser.add_argument("--inputs", type=Path)
     parser.add_argument("--variants", type=int, default=42426)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--check-targets", action="store_true", help="Require <1s analysis and <2s with reports")
     args = parser.parse_args()
+    if args.check_targets and (args.repeats < 5 or (not args.inputs and args.variants < 40000)):
+        parser.error("Use at least 40,000 variants and five warm repeats for the performance targets")
     if min(args.variants, args.repeats) < 1:
         parser.error("variants and repeats must be positive")
     print(
@@ -201,4 +220,11 @@ if __name__ == "__main__":
     )
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        measure(local_inputs(args.inputs) if args.inputs else fixture(root, args.variants), root, args.repeats)
+        medians = measure(
+            local_inputs(args.inputs) if args.inputs else fixture(root, args.variants),
+            root,
+            args.repeats,
+            check_targets=args.check_targets,
+        )
+        if args.check_targets and (medians["analysis"] >= 1 or medians["including_reports"] >= 2):
+            raise SystemExit("Performance target missed. See stage medians above.")

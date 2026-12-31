@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from flyby import reads
+from flyby import reads, run
 from flyby.common import alignment
 from flyby.variants import read_variants
 
@@ -53,6 +53,11 @@ def main():
     parser.add_argument("--sites")
     parser.add_argument("--germline")
     parser.add_argument("--barcodes", type=Path)
+    parser.add_argument(
+        "--profile-assay",
+        choices=("wes", "wgs", "panel"),
+        help="Time flyby.run on the supplied alignments and sites, without blind typing or report writing",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.repeats < 1 or (args.germline and not args.normal) or (args.barcodes and not args.reference):
@@ -71,10 +76,32 @@ def main():
                 start = time.perf_counter()
                 result = fn()
                 times.append(time.perf_counter() - start)
-        print(name, dict(counts), f"first={times[0]:.4f}s warm={statistics.median(times[1:]):.4f}s", flush=True)
+        warm = statistics.median(times[1:])
+        rate = ""
+        if name.endswith("depth"):
+            bases = round(sum((end - start) * d for (_, start, end), d in result.items()))
+            rate = f" interval_bases/s={bases / warm:.0f}"
+        if name == "bounded QC":
+            rate = f" primary_reads/s={result['primary_reads'] / warm:.0f}"
+        print(name, dict(counts), f"first={times[0]:.5f}s warm={warm:.5f}s{rate}", flush=True)
         return result
 
     ref = args.reference
+    if args.profile_assay:
+        measure(
+            "paired analysis" if args.normal else "tumor-only analysis",
+            lambda: run(
+                tumor_bam=args.bam,
+                normal_bam=args.normal,
+                reference_filename=ref,
+                targets=args.targets,
+                somatic_vcf=args.sites,
+                germline_vcf=args.germline,
+                assay=args.profile_assay,
+                scan_depth=True,
+                infer_hla=False,
+            ),
+        )
     measure("bounded QC", lambda: reads.read_qc(args.bam, reference_filename=ref))
     depth = measure(
         "targeted depth" if args.targets else "alignment depth",

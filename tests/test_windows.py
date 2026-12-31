@@ -87,3 +87,57 @@ def test_germline_repeats_and_split_alleles_cannot_fake_baf(tmp_path, monkeypatc
     )
     assert stats["n_hets"] == 1
     assert bins[0].minor_baf is None
+
+
+def test_site_windows_follow_requests_across_10kb_boundaries():
+    from flyby import Variant
+    from flyby.reads import _pileup_windows
+
+    sites = [Variant("1", pos, "C", "T") for pos in (9999, 10001, 19998, 19999, 5000000)]
+    sites.extend((Variant("1", 10001, "C", "A"), Variant("X", 1, "C", "T")))
+    groups = list(_pileup_windows(list(reversed(sites))))
+    assert [(chrom, list(group)) for chrom, group in groups] == [
+        ("chr1", [9998, 10000, 19997]),
+        ("chr1", [19998]),
+        ("chr1", [4999999]),
+        ("chrX", [0]),
+    ]
+    assert [v.alt for v in groups[0][1][10000]] == ["A", "T"]
+    assert not list(_pileup_windows([]))
+
+
+def test_grouping_retains_aliases_gc_order_and_distinct_par_blocks():
+    from flyby.cn import _segmentation_groups
+
+    bins = [
+        DepthBin(c, a, a + 10, 12, 10)
+        for c, a in [
+            ("chr3", 60),
+            ("X", 155800000),
+            ("3", 30),
+            ("chrX", 50000),
+            ("X", 4000000),
+            ("2", 10),
+        ]
+    ]
+    groups = list(_segmentation_groups(bins, [1, 2, 3, 4, 5, 6], "GRCh38"))
+    assert [(c, par, [lr for _, lr in pairs]) for c, par, pairs in groups] == [
+        ("chr3", False, [3, 1]),
+        ("chrX", True, [4]),
+        ("chrX", False, [5]),
+        ("chrX", True, [2]),
+        ("chr2", False, [6]),
+    ]
+    with pytest.raises(ValueError, match="Overlapping"):
+        list(_segmentation_groups(bins[:1] * 2, [1, 1], "GRCh38"))
+
+
+def test_cram_windows_bound_both_sparse_gaps_and_dense_spans():
+    from flyby import Variant
+    from flyby.reads import _pileup_windows, _target_windows
+
+    spans = [(i, i + 100) for i in range(0, 105_000, 5000)] + [(150_000, 150_100)]
+    assert [len(group) for group in _target_windows(spans, max_gap=10_000)] == [20, 1, 1]
+    sites = [Variant("1", pos + 1, "A", "T") for pos, _ in spans]
+    assert [len(group) for _, group in _pileup_windows(sites, cram=True)] == [20, 1, 1]
+    assert [len(group) for _, group in _pileup_windows(sites)] == [2] * 10 + [1, 1]

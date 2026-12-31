@@ -73,7 +73,8 @@ def read_qc(
     decoys = nonhuman_contigs or {}
     index_counts = {}
     with pysam.FastxFile(str(path)) if fastq else alignment(path, reference_filename, indexed=False) as handle:
-        if not fastq and handle.has_index():
+        indexed = not fastq and handle.has_index()
+        if indexed and not handle.is_cram:
             index_counts = {item.contig: item.mapped for item in handle.get_index_statistics()}
             other = {k: n for k, n in index_counts.items() if canonical_chrom(k) not in NUCLEAR_CHROMS | {"chrM"} and n}
             index_counts = {
@@ -111,9 +112,16 @@ def read_qc(
                 matches[label] += 1
             if counts["primary_reads"] >= limit:
                 break
+        if indexed and handle.is_cram:
+            # CRAI contains offsets, not alignment counts. Leave genome-wide
+            # totals absent and query only the requested decoy contigs.
+            available = set(handle.references)
+            index_counts["nonhuman_contigs"] = {
+                name: sum(not r.is_unmapped for r in handle.fetch(name)) for name in decoys if name in available
+            }
         # Unplaced reads in coordinate order are usually at the very end.
         # Report them separately because small files can overlap the prefix.
-        if markers and index_counts.get("unmapped"):
+        if markers and indexed and (handle.is_cram or index_counts.get("unmapped")):
             for read in handle.fetch("*"):
                 if read.is_secondary or read.is_supplementary or not read.query_sequence:
                     continue
@@ -255,7 +263,8 @@ def _observed_allele(pr: Any, v: Variant) -> str | None:
     if v.is_snv:
         return read.query_sequence[q] if pr.indel == 0 else "other"
     end = v.pos - 1 + len(v.ref)
-    if read.reference_end < end:
+    # A read ending at the anchor cannot distinguish REF from an insertion.
+    if read.reference_end < end or (len(v.alt) > len(v.ref) and read.reference_end == end):
         return None
     # Pairs include insertions immediately following the final reference base.
     stop = read.query_alignment_end
@@ -285,6 +294,16 @@ _PILEUP_OPTIONS: dict[str, Any] = {
     "max_depth": 100000,
     "truncate": True,
 }
+
+
+def _add_molecule_votes(
+    support: dict[str, Counter[str]], molecules: dict[tuple[str, str], Counter[str]]
+) -> None:
+    """Count one strict majority per cell and UMI at this site. Ties provide no coverage."""
+    for (cell, _), votes in molecules.items():
+        allele = max(votes, key=votes.__getitem__)
+        if 2 * votes[allele] > votes.total():
+            support[cell][allele] += 1
 
 
 def pileup_counts(
@@ -320,7 +339,7 @@ def pileup_counts(
                 for v in positions.get(col.reference_pos, ()):
                     sites: dict[str, Counter[str]] = defaultdict(Counter)
                     evidence: Counter[str] = Counter()
-                    seen = set()
+                    molecules: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
                     for pr in col.pileups:
                         r = pr.alignment
                         q = pr.query_position
@@ -330,18 +349,18 @@ def pileup_counts(
                         observed = _observed_allele(pr, v)
                         if observed is None:
                             continue
-                        if by_cell and deduplicate_umis and r.has_tag("UB"):
-                            key = (cell, r.get_tag("UB"))
-                            if key in seen:
-                                continue
-                            seen.add(key)
                         allele = "alt" if observed == v.alt else "ref" if observed == v.ref else "other"
+                        if by_cell and deduplicate_umis and r.has_tag("UB"):
+                            molecules[cell, r.get_tag("UB")][allele] += 1
+                            continue
                         sites[cell][allele] += 1
                         if bias is not None and allele != "other":
                             evidence[allele + ("_reverse" if r.is_reverse else "_forward")] += 1
                             evidence[allele + "_near_end"] += (
                                 min(q - r.query_alignment_start, r.query_alignment_end - 1 - q) < 5
                             )
+                    if molecules:
+                        _add_molecule_votes(sites, molecules)
                     if bias is not None and evidence:
                         flags = []
                         n_alt = sites["bulk"]["alt"]
@@ -410,7 +429,10 @@ def supplement_counts(
         r.update(pileup_counts(rna, unmeasured, reference_filename=reference_filename).get("bulk", {}))
     out = []
     for v in variants:
-        d, a = t.get(v.mutation_id, (v.depth, v.alt_count)) if v.alt_count is None else (v.depth, v.alt_count)
+        # Only a new tumor measurement should replace FORMAT/AF. Its integer
+        # counts may have been rounded from the original fraction.
+        tumor_counts = t.get(v.mutation_id) if v.alt_count is None else None
+        d, a = tumor_counts or (v.depth, v.alt_count)
         nd, na = n.get(v.mutation_id, (v.normal_depth, v.normal_alt))
         rd, ra = r.get(v.mutation_id, (v.rna_depth, v.rna_alt))
         out.append(
@@ -418,7 +440,7 @@ def supplement_counts(
                 v,
                 depth=d,
                 alt_count=a,
-                vaf=a / d if d and a is not None else v.vaf,
+                vaf=None if tumor_counts else v.vaf,
                 normal_depth=nd,
                 normal_alt=na,
                 rna_depth=rd,
@@ -469,7 +491,7 @@ def candidate_cell_snvs(
                 ref = bases[pos - start]
                 if ref not in "ACGT":
                     continue
-                molecules = set()
+                molecules: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
                 support: dict[str, Counter[str]] = defaultdict(Counter)
                 for pr in col.pileups:
                     r = pr.alignment
@@ -478,14 +500,14 @@ def candidate_cell_snvs(
                     cell = r.get_tag("CB")
                     if cell not in cells or not r.query_sequence:
                         continue
-                    if deduplicate_umis and r.has_tag("UB"):
-                        molecule = (cell, r.get_tag("UB"))
-                        if molecule in molecules:
-                            continue
-                        molecules.add(molecule)
                     base = r.query_sequence[pr.query_position]
-                    if base in "ACGT":
+                    if base not in "ACGT":
+                        continue
+                    if deduplicate_umis and r.has_tag("UB"):
+                        molecules[cell, r.get_tag("UB")][base] += 1
+                    else:
                         support[cell][base] += 1
+                _add_molecule_votes(support, molecules)
                 if len(support) < 6:
                     continue
                 for alt in "ACGT":

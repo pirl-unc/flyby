@@ -316,7 +316,13 @@ def _somatic_calls(src: Inputs, cfg: Settings, paths: Mapping, warnings: list[st
     for path, coding in ((src.somatic_vcf, False), (src.coding_vcf, True)):
         if path:
             calls.extend(
-                read_variants(path, tumor_sample=src.tumor_sample, normal_sample=src.normal_sample, coding=coding)
+                read_variants(
+                    path,
+                    tumor_sample=src.tumor_sample,
+                    normal_sample=src.normal_sample,
+                    coding=coding,
+                    shared_rna_sample=src.rna_sample if src.rna_vcf and Path(path).samefile(src.rna_vcf) else None,
+                )
             )
     mutations = merge_variants(calls)
     # Transcript observations can arrive before DNA. Never use them as a DNA call set.
@@ -438,6 +444,7 @@ def _fit_mutations(
         estimate,
         min_depth=cfg.min_depth,
         min_alt=cfg.min_alt,
+        inferred_sex=cfg.inferred_sex,
         sample_id=src.sample_id,
         genome_build=src.genome_build,
     )
@@ -526,7 +533,11 @@ def _cells(
             window_genes=cfg.window_genes,
             min_alt=cfg.cell_min_alt,
             min_vaf=cfg.cell_min_vaf,
-            known_sites=[v.mutation_id for v in mutations if (v.normal_vaf or 0) < MAX_NORMAL_VAF],
+            known_sites=[
+                v.mutation_id
+                for v in mutations
+                if not v.has_zero_tumor_support and (v.normal_vaf or 0) < MAX_NORMAL_VAF
+            ],
         )
         if not sc.candidate:
             warnings.append("Tumor cluster unresolved. Supply a control cluster, somatic evidence or a reviewed label.")

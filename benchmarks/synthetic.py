@@ -1,4 +1,5 @@
 import resource
+import sys
 import time
 
 import numpy as np
@@ -60,7 +61,7 @@ def simulate(p, n, noise, leakage, seed):
         "total",
         round(time.perf_counter() - start, 3),
         "MiB",
-        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024,
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024**2 if sys.platform == "darwin" else 1024),
         "p",
         result.purity,
         "seg",

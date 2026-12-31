@@ -194,6 +194,7 @@ def parse_sv_vcf(
                     is_unmated=is_unmated,
                     normal_support=normal_alt,
                     normal_vaf=normal_vaf,
+                    mate_id=info.get("MATEID") if svtype == "BND" else None,
                 )
             )
     if not hdr:
@@ -245,6 +246,17 @@ def annotate_svs(
         if not ev.is_unmated:
             by_chrom[canonical_chrom(ev.chrom2)].append((ev.pos2, idx))
 
+    # Retain each breakend for annotation, but a reciprocal VCF mate pair
+    # represents one junction. Never collapse unlinked events by proximity.
+    by_id = {ev.sv_id: i for i, ev in enumerate(events) if ev.svtype == "BND" and ev.mate_id}
+    junctions = list(range(len(events)))
+    for i, ev in enumerate(events):
+        if ev.svtype != "BND" or not ev.mate_id:
+            continue
+        mate = by_id.get(ev.mate_id)
+        if mate is not None and events[mate].mate_id == ev.sv_id:
+            junctions[i] = min(i, mate)
+
     cluster_labels: dict[int, tuple[str, str]] = {}
     strength: dict[int, tuple[bool, int]] = {}
     for chrom, ends in sorted(by_chrom.items()):
@@ -255,7 +267,8 @@ def annotate_svs(
             groups[-1].append((pos, idx))
         for number, group in enumerate(groups, 1):
             members = {i for _, i in group}
-            if len(members) < 4:
+            n_junctions = len({junctions[i] for i in members})
+            if n_junctions < 4:
                 continue
             lo, hi = group[0][0], group[-1][0]
             states = {
@@ -268,7 +281,7 @@ def annotate_svs(
             kinds = {events[i].svtype for i in members}
             complex_cn = ("INV" in kinds or {"DEL", "DUP"} <= kinds) and len(states) > 1
             label = "chromothripsis_candidate" if complex_cn else "clustered_breakpoints"
-            rank = (complex_cn, len(members))
+            rank = (complex_cn, n_junctions)
             for i in members:
                 if i not in strength or rank > strength[i]:
                     strength[i] = rank

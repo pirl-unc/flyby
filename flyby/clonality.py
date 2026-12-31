@@ -146,6 +146,7 @@ def build_clonality_rows(
     preservation: str = "unknown",
     tumor_sample: str | None = None,
     normal_sample: str | None = None,
+    inferred_sex: str | None = None,
 ) -> tuple[tuple[ClonalityRow, ...], int, int]:
     """Build count-supported rows with optional CN and supplied or inferred purity."""
     from .common import validate_build
@@ -166,6 +167,7 @@ def build_clonality_rows(
         genome_build=genome_build,
         min_depth=min_depth,
         min_alt=min_alt,
+        inferred_sex=inferred_sex,
     )
     rows = select_rows(all_rows, max_variants)
     return rows, sum(r.is_coding for r in rows), sum(r.is_coding for r in all_rows)

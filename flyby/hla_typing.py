@@ -12,6 +12,8 @@ import numpy as np
 
 from .common import alignment, open_text, validate_build
 from .hla import (
+    _allele_names,
+    _counting_panel,
     alignment_regions,
     count_allele_reads_from_bam,
     count_allele_reads_from_sequences,
@@ -28,11 +30,15 @@ CLASS_II = {"HLA-DRB1", "HLA-DQA1", "HLA-DQB1", "HLA-DPA1", "HLA-DPB1"}
 
 
 def load_hla_panel(path: str | Path, alleles: Sequence[str] = (), *, include_class_ii: bool = False) -> dict[str, str]:
-    """Accept IPD-IMGT/HLA or allele-labelled FASTA. Prefer the longest two-field representative."""
+    """Read IPD or labelled FASTA, retaining distinct sequences within each two-field allele.
+
+    A two-field request includes all its nucleotide variants. A more specific
+    request restricts the reference to that subtype and its descendants.
+    """
     source = Path(path).absolute()
     stat = source.stat()
     identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    selected = frozenset(normalize_allele(x)[0] for x in alleles)
+    selected = frozenset(_allele_names(x)[0] for x in alleles)
     # No mutable mapping escapes the cache, and only reference files are cached.
     return _read_panel(source, identity, selected, include_class_ii).copy()
 
@@ -43,15 +49,23 @@ def _read_panel(
 ) -> dict[str, str]:
     """Key the FASTA parse by file identity and requested allele set."""
     genes = CLASS_I | CLASS_II if include_class_ii else CLASS_I
-    prefixes = tuple(a.removeprefix("HLA-").rstrip("NLSCAQ") for a in selected) or tuple(g[4:] + "*" for g in genes)
+    requested = _requested_names(selected)
+    prefixes = tuple(a.removeprefix("HLA-").rstrip("NLSCAQ") for a in requested) or tuple(g[4:] + "*" for g in genes)
     refs: dict[str, str] = {}
     key = None
+    chunks: list[str] = []
+
+    def save() -> None:
+        if key and chunks:
+            seq = "".join(chunks)
+            if seq and refs.setdefault(key, seq) != seq:
+                raise ValueError(f"Conflicting FASTA sequences for {key}. Use distinct full allele names.")
+
     with open_text(path) as f:
-        chunks: list[str] = []
         for line in f:
             if line.startswith(">"):
-                if key and len(seq := "".join(chunks)) > len(refs.get(key, "")):
-                    refs[key] = seq
+                save()
+                key = None
                 chunks = []
                 fields = line[1:].split()
                 if not fields or (fields[0].startswith("HLA:") and len(fields) < 2):
@@ -59,28 +73,54 @@ def _read_panel(
                 ipd = fields[0].startswith("HLA:")
                 candidate = fields[1] if ipd else fields[0]
                 if ipd and not candidate.removeprefix("HLA-").startswith(prefixes):
-                    key = None
                     continue
                 try:
-                    canonical, gene = normalize_allele(candidate)
+                    full, family, gene = _allele_names(candidate)
                 except ValueError:
-                    key = None
                     continue
-                keep = canonical in selected if selected else gene in genes
-                key = canonical if keep else None
+                keep = _wanted(full, family, requested) if requested else gene in genes
+                if keep:
+                    key = full
             elif key:
                 chunks.append(line.strip().upper())
-        if key and len(seq := "".join(chunks)) > len(refs.get(key, "")):
-            refs[key] = seq
+        save()
     if not refs:
         raise ValueError("No matching HLA alleles in FASTA")
-    return refs
+    # Deduplicate identical sequences only within a reporting allele. Keep
+    # aliases in different families so equivalent calls remain ambiguous.
+    unique: dict[str, dict[str, str]] = defaultdict(dict)
+    for full in sorted(refs):
+        family = normalize_allele(full)[0]
+        unique[family].setdefault(refs[full], full)
+    result = {}
+    for family, variants in unique.items():
+        if len(variants) == 1 and family in selected:
+            result[family] = next(iter(variants))
+        else:
+            result.update((full, seq) for seq, full in variants.items())
+    return result
+
+
+def _requested_names(alleles: Iterable[str]) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = defaultdict(set)
+    for allele in alleles:
+        full, family, _ = _allele_names(allele)
+        names[family].add(full)
+    return names
+
+
+def _wanted(full: str, family: str, requested: Mapping[str, set[str]]) -> bool:
+    choices = requested.get(family, set())
+    # The expression suffix follows the last field, including on four-field names.
+    return family in choices or any(full == a or full.startswith(a.rstrip("NLSCAQ") + ":") for a in choices)
 
 
 def _best_pair(
     matches: dict[int, list[str]], missing: dict[int, int], spans: list[str], references: Mapping[str, str]
-) -> set[str]:
-    """Maximize jointly explained words, breaking ties by fewer unsupported words."""
+) -> dict[str, str]:
+    """Score full sequences, then return each resolved two-field name and a winning template."""
+    family = {a: normalize_allele(a)[0] for names in matches.values() for a in names}
+    families = {m: {family[a] for a in names} for m, names in matches.items()}
     ranked = sorted(matches, key=int.bit_count, reverse=True)
     # A second allele must add coherent evidence beyond a well-covered
     # single allele. Rank by explained words less unsupported sequence.
@@ -90,20 +130,39 @@ def _best_pair(
     extensive = bool(ranked and ranked[0].bit_count() > 500)
     cost = {m: missing[m] - floor if extensive else 0 for m in ranked}
     best = (0, 0)
-    consensus: set[str] = set()
+    consensus: dict[str, str] = {}
     ties: list[tuple[str, ...]] = []
     limit = 128
 
     def consider(score: tuple[int, int], *masks: int) -> None:
         nonlocal best, consensus
-        names = {matches[m][0] for m in masks if len(matches[m]) == 1}
+        if score < best:
+            return
+        options = [families[m] for m in masks]
+        if len(masks) == 2 and len(options[0]) == 1 and options[0] == options[1]:
+            return  # Two synonymous alternatives cannot fill both genotype slots.
+        # Intersect at reporting resolution even when the number of tied
+        # sequence combinations is too large for the span tie-breaker.
+        required = {next(iter(o)) for o in options if len(o) == 1}
+        if len(options) == 2 and len(options[0] | options[1]) == 2:
+            required = options[0] | options[1]
         if score > best:
             ties.clear()
-            best, consensus = score, names
-        elif score == best:
-            consensus &= names
-        if score == best and len(ties) <= limit:
+            best = score
+            # Keep a compatible pair even if an ambiguous mask also has a
+            # template from the other (required) family.
+            winner = next(
+                pair
+                for pair in product(*(matches[m] for m in masks))
+                if len(pair) == 1 or family[pair[0]] != family[pair[1]]
+            )
+            consensus = {family[a]: a for a in winner if family[a] in required}
+        else:
+            consensus = {name: a for name, a in consensus.items() if name in required}
+        if len(ties) <= limit:
             for pair in product(*(matches[m] for m in masks)):
+                if len(pair) == 2 and family[pair[0]] == family[pair[1]]:
+                    continue
                 ties.append(pair)
                 if len(ties) > limit:
                     break
@@ -132,7 +191,10 @@ def _best_pair(
         hits[allele] = {i for i, word in enumerate(spans) if word in seq or word in reverse}
     scores = [len(set().union(*(hits[a] for a in pair))) for pair in ties]
     best_count = max(scores)
-    return set.intersection(*(set(pair) for pair, n in zip(ties, scores, strict=True) if n > best_count - 3))
+    survivors = [pair for pair, n in zip(ties, scores, strict=True) if n > best_count - 3]
+    shared = set.intersection(*({family[a] for a in pair} for pair in survivors))
+    winner = ties[scores.index(best_count)]
+    return {family[a]: a for a in winner if family[a] in shared}
 
 
 @lru_cache(maxsize=8)
@@ -151,14 +213,15 @@ def infer_hla_candidates(
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
-    Tied solutions can share one identifiable allele. One match never establishes homozygosity.
+    Return two-field names with the supported reference sequences. Ties at
+    higher resolution retain the shared name and one best-scoring template.
+    One match never establishes homozygosity.
     """
     if min_reads < 1 or not 1 <= k <= 31:
         raise ValueError("Expected positive min_reads and k in [1, 31]")
     grouped: dict[str, list[str]] = defaultdict(list)
-    for allele in references:
-        gene = allele.partition("*")[0] if allele.startswith("HLA-") and "*" in allele else normalize_allele(allele)[1]
-        grouped[gene].append(allele)
+    for allele in sorted(references):
+        grouped[normalize_allele(allele)[1]].append(allele)
     indexes = {}
     shared: set[int] = set()
     relevant: set[int] = set()
@@ -220,8 +283,12 @@ def infer_hla_candidates(
         for mask, names in matches.items():
             if len(names) < 2:
                 continue
-            base = names[0].rstrip("NLSCAQ")
-            if base in names and all(n.rstrip("NLSCAQ") == base and references[n] == references[base] for n in names):
+            base = next((n for n in names if n == n.rstrip("NLSCAQ")), None)
+            if base is not None and all(
+                normalize_allele(n)[0].rstrip("NLSCAQ") == normalize_allele(base)[0]
+                and references[n] == references[base]
+                for n in names
+            ):
                 matches[mask] = [base]
         if matches:
             # With essentially complete coverage, require credible sequence
@@ -230,8 +297,8 @@ def infer_hla_candidates(
             if best > 500:
                 matches = {m: n for m, n in matches.items() if m.bit_count() >= 0.85 * best}
                 missing = {m: missing[m] for m in matches}
-        for name in sorted(_best_pair(matches, missing, spans, references)):
-            chosen[name] = references[name]
+        for name, template in sorted(_best_pair(matches, missing, spans, references).items()):
+            chosen[name] = references[template]
     return chosen
 
 
@@ -251,8 +318,12 @@ def hla_from_alignments(
     """Collect per-locus counts, using genomic and spliced references by assay."""
     validate_build(genome_build)
     warnings: list[str] = []
-    given = {normalize_allele(a)[0]: seq for a, seq in (references or {}).items()}
-    requested = {normalize_allele(a)[0] for a in alleles}
+    requested = _requested_names(alleles)
+    given = {}
+    for name, seq in (references or {}).items():
+        full, family, _ = _allele_names(name)
+        if not requested or _wanted(full, family, requested):
+            given[full] = seq
 
     def reads(path, gene):
         return iter_bam_region_sequences(
@@ -269,6 +340,7 @@ def hla_from_alignments(
         return {}, {}, ["No mapped reads in the MHC region."], "unassessed"
     panels: dict[bool, dict[str, str]] = {}
     selected: dict[str, str] = {}
+    templates: dict[bool, dict[str, str]] = defaultdict(dict)
     counted: dict[str, dict[str, int]] = {}
     backends = set()
     for label in ("normal", "tumor", "rna", "cells"):
@@ -278,17 +350,23 @@ def hla_from_alignments(
         genomic = label in {"normal", "tumor"}
         if genomic not in panels:
             try:
-                panels[genomic] = given or load_hla_panel(
-                    fasta or fetch_imgt_hla_fasta(genomic=genomic), alleles, include_class_ii=include_class_ii
+                panels[genomic] = (
+                    given
+                    if references
+                    else load_hla_panel(
+                        fasta or fetch_imgt_hla_fasta(genomic=genomic), alleles, include_class_ii=include_class_ii
+                    )
                 )
             except OSError as exc:
                 warnings.append(f"HLA reference unavailable ({exc}). Provide --hla-fasta for offline typing.")
                 continue
         panel = panels[genomic]
         if requested:
-            if requested - panel.keys():
+            typed = _counting_panel(panel)
+            if requested.keys() - typed.keys():
                 warnings.append("Missing HLA reference sequences. Incomplete loci cannot establish allele loss.")
-            selected.update({a: panel[a] for a in sorted(requested) if a in panel})
+            selected.update(typed)
+            templates[genomic] = typed
         else:
             for gene in sorted(genes):
                 if any(a.startswith(gene + "*") for a in selected):
@@ -301,11 +379,19 @@ def hla_from_alignments(
                 inferred = infer_hla_candidates(chain((first,), seqs), choices, min_reads=min_reads)
                 if inferred:
                     selected.update(inferred)
+                    templates[genomic].update(inferred)
                     note = f"Provisional {gene} matches from {label}. Confirm with independent typing."
                     if len(inferred) == 1:
                         note += " Only one candidate resolved. This does not establish homozygosity or allele loss."
                     warnings.append(note)
-        refs = {a: panel[a] for a in selected if a in panel}
+            # A genomic winner can have a different set of spliced records.
+            # Reuse its exact template for the same assay, and count all
+            # compatible sequences for previously typed loci in another assay.
+            other = selected.keys() - templates[genomic].keys()
+            if other:
+                compatible = {a: seq for a, seq in panel.items() if normalize_allele(a)[0] in other}
+                templates[genomic].update(_counting_panel(compatible))
+        refs = templates[genomic]
         if label == "cells":
             selected.update(refs)
         elif refs:

@@ -8,6 +8,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
+
 from .cn import canonical_chrom, extract_vcf_ad_vaf, resolve_tumor_sample_column
 from .common import open_text, parse_info_map
 from .loci import GeneIntervals, gene_loci
@@ -41,7 +43,18 @@ def allele_counts(fmt: list[str], sample: str, index: int) -> tuple[int | None, 
     depth = ref + alt if ref is not None and alt is not None else None
     if "AD" in fmt and fmt.index("AD") < len(fields):
         raw = fields[fmt.index("AD")].split(",")
-        if len(raw) > index and all(x.isdigit() for x in raw):
+        if any(part.startswith("-") for part in raw):
+            raise ValueError("Invalid negative VCF allele depth")
+        if len(raw) > 2 and any(part in ("", ".") for part in raw):
+            # REF + this ALT alone undercounts a multiallelic locus.
+            dp = fields[fmt.index("DP")] if "DP" in fmt and fmt.index("DP") < len(fields) else ""
+            if dp.isdigit() and len(raw) > index and raw[index].isdigit():
+                depth, alt = int(dp), int(raw[index])
+                frac = alt / depth if depth else None
+            else:
+                without_ad = ["." if key == "AD" else key for key in fmt]
+                return None, None, extract_vcf_ad_vaf(without_ad, fields, index)[2]
+        elif len(raw) > index and all(x.isdigit() for x in raw):
             depth, alt = sum(map(int, raw)), int(raw[index])
             frac = alt / depth if depth else None
     if frac is not None and not 0 <= frac <= 1:
@@ -110,6 +123,23 @@ def annotated_effects(
     return tuple(sorted(result))
 
 
+# Only dispatch unannotated, one-sample SNVs with two complete AD counts.
+# Each accepted field is validated before np.fromstring (which can truncate on bad input).
+_SIMPLE_AD = re.compile(
+    r"([^\t\r\n]+)\t([0-9]+)\t[^\t]*\t([ACGT])\t([ACGT])\t[^\t]*\t(?:PASS|\.)\t\.\t"
+    r"(?P<gt>GT:)?(?P<gq>GQ:)?(?P<dp>DP:)?AD(?P<vaf>:VAF:PL)?\t"
+    r"(?(gt)[^:\t\r\n]*:)(?(gq)[0-9.]+:)(?(dp)[0-9]+:)"
+    r"(?P<ad>[0-9]{1,15},[0-9]{1,15})(?(vaf):(?:0(?:\.[0-9]+)?|1(?:\.0+)?|\.):[^:\t\r\n]*)\r?\n?"
+)
+
+
+def _ad_batch(rows: list[tuple[str, str, str, str, str]], coding: bool) -> Iterable[Variant]:
+    counts = np.fromstring(",".join(row[4] for row in rows), sep=",", dtype=np.int64).reshape(-1, 2)
+    depths = counts.sum(axis=1).tolist()
+    for (chrom, pos, ref, alt, _), depth, support in zip(rows, depths, counts[:, 1].tolist(), strict=True):
+        yield Variant(chrom, int(pos), ref, alt, depth, support, coding=coding)
+
+
 def read_variants(
     path: str | Path,
     *,
@@ -122,14 +152,28 @@ def read_variants(
     tumor = normal = None
     csq: list[str] = []
     names: list[str] = []
+    pending: list[tuple[str, str, str, str, str]] = []
     header = False
     with open_text(path) as f:
         for line in f:
+            if len(names) == 1 and shared_rna_sample is None:
+                match = _SIMPLE_AD.fullmatch(line)
+                if match and not line.startswith("#") and match[3] != match[4] and match["ad"].strip("0,"):
+                    pending.append((match[1], match[2], match[3], match[4], match["ad"]))
+                    if len(pending) == 4096:
+                        yield from _ad_batch(pending, coding)
+                        pending.clear()
+                    continue
+            if pending:
+                yield from _ad_batch(pending, coding)
+                pending.clear()
             if line.startswith("##INFO=<ID=CSQ,") and "Format:" in line:
                 csq = line.split("Format:", 1)[1].split('"')[0].strip().split("|")
             if line.startswith("#CHROM"):
                 header = True
                 names = line.rstrip("\r\n").split("\t")[9:]
+                if len(set(names)) != len(names):
+                    raise ValueError("Duplicate sample names in VCF header")
                 if not names and (normal_sample or tumor_sample or shared_rna_sample):
                     raise ValueError("No samples in sites-only VCF")
                 if names:
@@ -224,13 +268,16 @@ def read_variants(
                 )
         if not header:
             raise ValueError(f"Missing #CHROM header in {path}")
+        if pending:
+            yield from _ad_batch(pending, coding)
 
 
 def merge_variants(records: Iterable[Variant]) -> tuple[Variant, ...]:
     """Merge coding annotations with measurements from the same genomic allele."""
     unique: dict[str, Variant] = {}
     for v in records:
-        prior = unique.get(v.mutation_id)
+        key = v.mutation_id
+        prior = unique.get(key)
         if prior:
             normal = max((prior, v), key=lambda x: (x.normal_alt is not None, x.normal_depth or 0))
             rna = max((prior, v), key=lambda x: (x.rna_alt is not None, x.rna_depth or 0))
@@ -246,7 +293,7 @@ def merge_variants(records: Iterable[Variant]) -> tuple[Variant, ...]:
                 rna_depth=rna.rna_depth,
                 rna_alt=rna.rna_alt,
             )
-        unique[v.mutation_id] = v
+        unique[key] = v
     return tuple(unique.values())
 
 

@@ -94,3 +94,11 @@ TSV coordinates use 1-based inclusive positions, except cell window positions wh
 | `cell_membership` | `cell cluster seed_or_recruitment_round marker_fraction supporting_sites` describe expression and variant evidence. Membership is exploratory. |
 
 `tumor_state.yaml` includes the run settings and evidence types, the conditional purity model, CN fit, cluster and RNA summaries, interpreted immune calls and QC. Use the TSVs for individual observations. The Vaxrank export omits inferred genotype decisions and leaves `rna_ntpm` empty because measured bulk TPM has a different meaning. Read the structured notes before interpreting an APM flag.
+
+### Columnar mutation output
+
+Install `flyby[arrow]` for `flyby.mutation_batches(profile)`. It yields typed PyArrow
+record batches in the same order as `mutations.tsv` with a stable schema even
+when a whole batch lacks RNA or fit evidence. Null counts and measured zeroes
+remain distinct. Use `flyby.mutation_table(profile)` for dictionaries.
+The default TSV writer streams tuples directly so writing a report needs no Arrow installation.

@@ -54,6 +54,7 @@ _EXPORTS = {
     "load_hla_panel": "hla_typing",
     "load_screen_yaml": "pipeline",
     "lookup_segment": "cn",
+    "mutation_batches": "evidence",
     "mutation_table": "evidence",
     "normal_cn_for_interval": "cn",
     "normalize_allele": "hla",

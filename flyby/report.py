@@ -12,7 +12,7 @@ from typing import Any
 from .clonality import write_clonality_tsv
 from .cn import write_cn_segments_tsv
 from .common import dump_yaml
-from .evidence import mutation_table
+from .evidence import MUTATION_COLUMNS, mutation_rows
 from .hla import reconcile_rna_counts, write_mhc_allele_status_json
 from .models import TumorProfile
 from .sv import write_sv_annotations_tsv
@@ -534,7 +534,11 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
         write_table(root / "lineage.tsv", p.rna_context.lineage["evidence"])
         write_table(root / "rna_cell_lines.tsv", p.rna_context.lineage.get("cell_lines", ()))
         write_table(root / "rna_cohorts.tsv", p.rna_context.lineage.get("references", {}).get("matches", ()))
-    write_table(root / "mutations.tsv", mutation_table(p))
+    if p.mutations:
+        with (root / "mutations.tsv").open("w", newline="", encoding="utf8") as f:
+            writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+            writer.writerow(MUTATION_COLUMNS)
+            writer.writerows(mutation_rows(p))
     if p.rna_context and p.rna_context.variant_counts:
         dna = {v.mutation_id for v in p.mutations}
         write_table(

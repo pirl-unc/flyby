@@ -76,3 +76,36 @@ compressed screen reuse, mutations.tsv and the Vaxrank allele export.
 The RNA check replays each bundled cohort center and exact mixtures of the
 two background templates. A match tests internal consistency. Estimating
 accuracy on independent samples requires separate data.
+
+## Independent RNA typing
+
+See [the donor evaluation](../docs/hla-benchmark.md) before interpreting blind calls.
+Use a checkout with the BAM extra, samtools with HTTPS support and enough room
+for the public slices. The download stage uses EBI indexed regions and the
+Flyby reference cache. Rerun preparation after any failed transfer. A cached
+BAM must match its source file's mapped count in [the manifest](geuvadis.tsv).
+Run the two evaluation commands offline.
+
+```sh
+export PYTHONPATH="$PWD"
+python benchmarks/donors.py out/geuvadis --split held-out --prepare --common
+python benchmarks/donors.py out/geuvadis --split held-out
+python benchmarks/donors.py out/geuvadis --split held-out --common
+```
+
+Use `--split development` for the first four eligible donors in each group.
+The common-panel option builds a separate reference for comparison. It never
+loads the expected alleles into the matching or counting path.
+
+For single-locus performance, choose the independent pair only for the
+counting stage. The blind stage always sees the entire requested locus.
+
+```sh
+python benchmarks/hla.py out/geuvadis/NA18505.bam out/geuvadis/hla_nuc.fasta --build GRCh37 --alleles 'B*15:03' 'B*53:01'
+PARAKEET_DEVICE_FALLBACK=error FLYBY_TEST_METAL=1 ./test.sh tests/test_hla_fast.py
+```
+
+The short-read timing example needs the development inputs. Use
+`--backend parakeet:mps` on a supported Mac to time the Metal path. Add
+`--reference` for CRAM. The benchmark checks each assignment including
+unassigned reads against the Python counter outside the timed loop.

@@ -1,5 +1,7 @@
 # How fast is Flyby?
 
+For the independent accuracy results, read [blind HLA typing on 24 held-out donors](hla-benchmark.md).
+
 These are exploratory measurements during development of 0.2.1 on 30 December 2026. Timings include the Python analysis and writing results, excluding interpreter startup, downloading, alignment and preparing inputs. Real sample measurements use existing calls or selected regions. They cannot predict the time to read a full pair of genome BAMs.
 
 ## Public cell lines

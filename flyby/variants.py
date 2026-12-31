@@ -36,7 +36,9 @@ TRUNCATING = frozenset(
 )
 
 
-def allele_counts(fmt: list[str], sample: str, index: int) -> tuple[int | None, int | None, float | None]:
+def allele_counts(
+    fmt: list[str], sample: str, index: int, n_alts: int = 1
+) -> tuple[int | None, int | None, float | None]:
     """Count every observed allele in the denominator, including other ALTs."""
     fields = sample.split(":")
     ref, alt, frac = extract_vcf_ad_vaf(fmt, fields, index)
@@ -45,15 +47,18 @@ def allele_counts(fmt: list[str], sample: str, index: int) -> tuple[int | None, 
         raw = fields[fmt.index("AD")].split(",")
         if any(part.startswith("-") for part in raw):
             raise ValueError("Invalid negative VCF allele depth")
-        if len(raw) > 2 and any(part in ("", ".") for part in raw):
+        incomplete = len(raw) <= n_alts or any(part in ("", ".") for part in raw)
+        if incomplete and len(raw) > 1:
             # REF + this ALT alone undercounts a multiallelic locus.
             dp = fields[fmt.index("DP")] if "DP" in fmt and fmt.index("DP") < len(fields) else ""
             if dp.isdigit() and len(raw) > index and raw[index].isdigit():
                 depth, alt = int(dp), int(raw[index])
+                if sum(int(v) for v in raw if v.isdigit()) > depth:
+                    raise ValueError("Partial VCF allele counts exceed DP")
                 frac = alt / depth if depth else None
             else:
                 without_ad = ["." if key == "AD" else key for key in fmt]
-                return None, None, extract_vcf_ad_vaf(without_ad, fields, index)[2]
+                return allele_counts(without_ad, sample, index, n_alts)
         elif len(raw) > index and all(x.isdigit() for x in raw):
             depth, alt = sum(map(int, raw)), int(raw[index])
             frac = alt / depth if depth else None
@@ -215,7 +220,8 @@ def read_variants(
                 gt_index = fmt.index("GT")
                 if gt_index < len(sample):
                     called = set(re.split(r"[/|]", sample[gt_index])) - {".", ""}
-            for i, alt in enumerate(alts.split(","), 1):
+            alternatives = alts.split(",")
+            for i, alt in enumerate(alternatives, 1):
                 if ref.upper() == alt.upper() or not re.fullmatch("[ACGTN]+", alt, re.I):
                     continue
                 if len(names) == 1 and "," not in alts and {"NDP", "NAD", "NAF", "DP", "AD", "AF"} <= set(fmt):
@@ -223,14 +229,22 @@ def read_variants(
                     d, a, v = paired_depths(fields, "")
                     nd, na, _ = paired_depths(fields, "N")
                 else:
-                    d, a, v = allele_counts(fmt, cols[9 + tumor], i) if tumor is not None else (None, None, None)
-                    nd, na, _ = allele_counts(fmt, cols[9 + normal], i) if normal is not None else (None, None, None)
+                    d, a, v = (
+                        allele_counts(fmt, cols[9 + tumor], i, len(alternatives))
+                        if tumor is not None
+                        else (None, None, None)
+                    )
+                    nd, na, _ = (
+                        allele_counts(fmt, cols[9 + normal], i, len(alternatives))
+                        if normal is not None
+                        else (None, None, None)
+                    )
                 if shared_rna_sample is not None:
                     # PASS describes the union of samples. Keep unmeasured genotype calls,
                     # but never promote an RNA observation to a somatic DNA event.
                     if called and str(i) not in called:
                         continue
-                    if (d and a == 0) or (not called and not (a or v)):
+                    if a == 0 or v == 0 or (not called and not (a or v)):
                         continue
                 if v is None and tumor is None:
                     # INFO/AF can be a population frequency. Only use explicitly labelled tumor fractions.
@@ -240,7 +254,7 @@ def read_variants(
                         if not math.isfinite(v) or not 0 <= v <= 1:
                             raise ValueError("Invalid tumor VAF")
                 effects = annotated_effects(
-                    info, alt, csq, multiallelic="," in alts, ref=ref, index=i, alts=alts.split(",")
+                    info, alt, csq, multiallelic="," in alts, ref=ref, index=i, alts=alternatives
                 )
                 coding_terms = {
                     "missense_variant",
@@ -275,10 +289,26 @@ def read_variants(
 def merge_variants(records: Iterable[Variant]) -> tuple[Variant, ...]:
     """Merge coding annotations with measurements from the same genomic allele."""
     unique: dict[str, Variant] = {}
+    # Only index competing measurements when a locus actually repeats.
+    depths: dict[tuple[str, str, int], int] = {}
+    fractions: dict[tuple[str, int | None, int | None], float] = {}
     for v in records:
         key = v.mutation_id
         prior = unique.get(key)
         if prior:
+            # A deeper winning record must not hide conflicting shallower duplicates.
+            for row in (prior, v):
+                for assay, depth, alt in (
+                    ("tumor", row.depth, row.alt_count),
+                    ("normal", row.normal_depth, row.normal_alt),
+                    ("RNA", row.rna_depth, row.rna_alt),
+                ):
+                    if depth is not None and alt is not None and depths.setdefault((key, assay, depth), alt) != alt:
+                        raise ValueError(
+                            f"Conflicting {assay} ALT counts for {key} at depth {depth}. Resolve duplicate records."
+                        )
+                if row.vaf is not None and fractions.setdefault((key, row.depth, row.alt_count), row.vaf) != row.vaf:
+                    raise ValueError(f"Conflicting tumor fractions for {key}. Resolve duplicate records.")
             normal = max((prior, v), key=lambda x: (x.normal_alt is not None, x.normal_depth or 0))
             rna = max((prior, v), key=lambda x: (x.rna_alt is not None, x.rna_depth or 0))
             # Preserve a measured pair together. A deeper annotation-only row

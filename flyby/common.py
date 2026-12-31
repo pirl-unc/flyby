@@ -27,7 +27,17 @@ def open_text(path: str | Path) -> IO[str]:
 def write_document(path: str | Path, text: str) -> None:
     """Write a JSON or YAML document, matching the reader for gzip paths."""
     p = Path(path)
-    if p.suffix.lower() == ".gz":
+    if p.suffix.lower() in (".bgz", ".bgzf"):
+        try:
+            from pysam import BGZFile
+        except ImportError:
+            # Sequential readers also accept standard gzip without the BAM extra.
+            pass
+        else:
+            with BGZFile(str(p), "wb", index=None) as stream:
+                stream.write(text.encode("utf-8"))
+            return
+    if p.suffix.lower() in (".gz", ".bgz", ".bgzf"):
         with gzip.open(p, "wt", encoding="utf-8") as stream:
             stream.write(text)
     else:

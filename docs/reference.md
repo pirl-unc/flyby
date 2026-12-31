@@ -29,13 +29,25 @@ Screens retain preliminary CN, patient, sample, build, measured allele counts, R
 ## Evidence and options
 
 - `--depth-bins` (`--cn-bins`), `--tumor-bam`, `--normal-bam`, `--germline-vcf`, `--targets` and `--bin-size` control DNA input. `--assay` accepts wgs, wes or panel. `--preservation` accepts unknown, fresh, frozen or ffpe.
-- `--somatic-vcf`, `--coding-vcf` and `--sv-vcf` take passing calls. Use `--tumor-sample`, `--normal-sample` and `--rna-sample` for VCF column names. `--sample-id` labels results. `--purity` fixes the DNA fraction. `--min-depth` and `--min-alt` filter clonality fits. `--max-clonality-variants` (`--max-variants`) is a hard budget across distinct mutations with coding priority.
-- `--rna-mode markers` skips reference decomposition. The default `auto` attempts decomposition when enough genes match the reference (default 200) and the RNA extra is available. `--rna-min-genes` changes that minimum. In Python pass `rna_mode="markers"` to `run`, `screen` or `contextualize_rna`.
+- `--somatic-vcf`, `--coding-vcf` and `--sv-vcf` take passing calls. Use `--tumor-sample`, `--normal-sample` and `--rna-sample` for VCF column names. `--sample-id` labels results. `--purity` fixes the DNA fraction. `--min-depth` and `--min-alt` filter clonality fits. `--max-clonality-variants` (`--max-variants`) is an optional hard budget across distinct mutations with coding priority. Omit it to fit every eligible WGS mutation.
+- The default `--rna-mode auto` uses local references for tables with at least 200 genes. `--rna-min-genes` adjusts the minimum. Use `markers` to skip references or `trufflepig` to request the optional external model. Python accepts the same `rna_mode` values in `run`, `screen` and `contextualize_rna`.
 - `--expression-tpm` (`--expression-tsv`), `--background-tpm`, `--cancer-type-hint` (`--cancer-type`), `--rna-bam` and `--rna-vcf` supply RNA evidence. `--rna-purity-prior` can constrain a DNA fit. Check sensitivity with `--rna-purity-weight 0`.
 - `--typed-alleles` (`--alleles`) accepts comma-separated names. `--hla-dna-counts`, `--normal-hla-dna-counts` and `--hla-rna-counts` accept JSON files such as `{"A*01:01": 20, "A*02:01": 0}`. `--hla-fasta` overrides the reference for every supplied assay. `--no-infer-hla` turns off blind matching. Add `--include-class-ii` to search DRB1, DQA1, DQB1, DPA1 and DPB1 as well as A, B and C.
 - `--gene-bed` reads one BED4 span per gene. Column four is the gene symbol. It overrides built-in spans and supplies cell gene positions. For a custom MHC contig, provide its actual name, a matching FASTA and typed alleles recognized by MHCgnomes. Human autosome, karyotype and immune-panel assumptions still apply to the other analyses.
 - `--cells`, `--cell-layer`, `--cluster-col`, `--cell-evidence`, `--tumor-cluster` and `--reference-cluster` describe the matrix and comparisons. `--cell-bam` supplies known-site evidence. `--cell-reference` enables mismatch discovery. Use `--cell-targets` to limit discovery to BED regions, and `--cell-min-alt`, `--cell-min-vaf` or `--no-deduplicate-umis` to change support rules.
 - `--reads`, `--read-limit`, `--contaminant-fasta` and repeatable `--nonhuman-contig CONTIG=NAME` control QC. `--backend numpy` uses the reference implementation. The default auto mode selects a working Parakeet backend where available. A requested Metal backend uses NumPy for double-precision clonality and records a warning.
+
+## RNA references
+
+Install `flyby[rna]`. The default RNA analysis reads the Pirlygenes data bundle from local storage. To prepare a worker, populate the cache once in a networked environment using the same Pirlygenes release and user cache path used for analysis.
+
+```sh
+python -c 'from pirlygenes import data_bundle; print(data_bundle.ensure_local())'
+```
+
+The cohort matrix and HPA template file work independently. A missing file gives a warning and the remaining analyses continue. Flyby never starts a reference rebuild or a cohort download during the default RNA analysis. A new Python process picks up a changed reference bundle.
+
+For an existing integration that consumes Trufflepig's `rna_purity_estimate`, install `flyby[trufflepig]` and set `rna_mode="trufflepig"`. This requests the previous model explicitly. Pass a known cancer type to avoid a search in that model. The standard mode returns `background_fractions` and `residual_fraction` with no calibrated RNA estimate. It can rank cohorts without a type hint.
 
 ## Python
 
@@ -48,7 +60,7 @@ profile = flyby.run(inputs, settings, expression_tpm="examples/expression.tsv")
 print(profile.qc["sample_assessment"], profile.purity.to_dict())
 print(flyby.hla_expression(profile)["HLA-B"])
 
-# Independent marker screen, no reference decomposition
+# Independent lineage screen, no background subtraction
 lineage = flyby.estimate_lineage("examples/expression.tsv")
 print(lineage["status"], lineage["leading_panel"], lineage["evidence"])
 ```

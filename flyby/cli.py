@@ -88,8 +88,8 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
     rna.add_argument("--expression-tpm", "--expression-tsv", help="Gene-level TPM or Kallisto gene abundance table.")
     rna.add_argument(
         "--rna-mode",
-        choices=("auto", "markers"),
-        help="Use markers for a quick first look. Auto adds reference decomposition when available.",
+        choices=("auto", "markers", "trufflepig"),
+        help="Auto uses local RNA references. Markers skips decomposition. Trufflepig requests the external model.",
     )
     rna.add_argument("--cancer-type-hint", "--cancer-type")
     rna.add_argument("--typed-alleles", "--alleles", type=parse_alleles_arg, help="Comma-separated typed alleles.")
@@ -207,6 +207,8 @@ def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
         "assessment": p.qc["sample_assessment"],
         "purity": p.purity.estimate,
         "rna_lineage": p.rna_context.lineage.get("leading_panel") if p.rna_context else None,
+        "rna_background": p.rna_context.background_fractions if p.rna_context else {},
+        "rna_residual": p.rna_context.residual_fraction if p.rna_context else None,
         "rna_content": p.rna_context.rna_purity_estimate if p.rna_context else None,
         "rna_content_range": p.rna_context.purity_range if p.rna_context else None,
         "rna_method": p.rna_context.source if p.rna_context else None,

@@ -36,8 +36,8 @@ parakeet = [
 rna = [
     "pirlygenes>=6.5.0",
     "pandas>=3,<4",
-    "pirl-trufflepig>=1.33.0",
 ]
+trufflepig = ["pirlygenes>=6.5.0", "pandas>=3,<4", "pirl-trufflepig>=1.33.0"]
 bam = [
     "pysam>=0.22",
 ]

@@ -326,7 +326,8 @@ def curated_immune_escape_genes() -> dict[str, str]:
     """Return ``gene_symbol -> category`` from ``pirlygenes`` (with compact stdlib fallback)."""
     mapping: dict[str, str] = {}
     try:
-        pg = importlib.import_module("pirlygenes")
+        pg = importlib.import_module("pirlygenes.load_dataset")
+        frame = pg.get_data("gene-sets")
         category_order = (
             ("MHC1_presentation", "mhc1_apm"),
             ("MHC2_presentation", "mhc2_apm"),
@@ -335,7 +336,7 @@ def curated_immune_escape_genes() -> dict[str, str]:
             ("Immune_escape", "immune_escape"),
         )
         for pg_cat, label in category_order:
-            for sym in sorted(pg.gene_set_symbols(pg_cat)):
+            for sym in sorted(frame.loc[frame["Category"] == pg_cat, "Symbol"]):
                 mapping.setdefault(str(sym).upper(), label)
     except ImportError:
         fallback = {

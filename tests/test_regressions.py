@@ -224,7 +224,6 @@ def test_rna_stromal_and_provenance(tmp_path, monkeypatch):
     assert expr.stromal_score and expr.immune_infiltration_score is None and expr.gene_tpm["OTHER"] == 10
     with pytest.raises(ValueError):
         run(expression_tpm=path, background_tpm={"a": float("nan")})
-    pytest.importorskip("trufflepig.common")
     result = flyby.contextualize_rna({f"UNMATCHED{i}": 1 for i in range(220)})
     assert result.source != "trufflepig" and result.warnings
 

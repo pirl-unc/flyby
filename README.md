@@ -10,18 +10,18 @@ Install from [PyPI](https://pypi.org/project/flyby/) with `pip install flyby` or
 
 Use `flyby run` for **one specimen**. Give it the measurements you have, open `summary.md`, then check the observations in the linked tables. You can add evidence on a later run. Keep runs in separate directories so an earlier result is always available for comparison.
 
-**Start with RNA.** For a quick look at gene expression, including immune panel coverage, measured zeros and relative expression, use the marker mode.
+**Start with RNA.** A gene TPM table gives you immune expression and lineage markers. With local references, the same command ranks cancer cohorts and estimates background RNA.
 
 ```sh
-flyby run --sample-id biopsy --expression-tpm genes.tsv --rna-mode markers -o out/rna
+flyby run --sample-id biopsy --expression-tpm genes.tsv -o out/rna
 ```
 
-A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an offline Ensembl gene index, broader panels and reference models. Omit `--rna-mode markers` to enable reference decomposition when available. Read the model range and lineage assumption alongside the RNA estimate. A marker score, an RNA fraction and a DNA tumor cell fraction answer different questions.
+A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an Ensembl index and Pirlygenes panels. Flyby uses local reference files when available. See [offline setup](docs/reference.md#rna-references) for workers. The default no longer invokes Trufflepig. To reproduce its separate tumor-content estimate use `--rna-mode trufflepig` with the Trufflepig extra. **RNA left after background subtraction can include unmodeled cells.** It is never used as DNA purity.
 
 The summary shows the strongest lineage marker panels and the genes behind them. HLA-A, HLA-B and HLA-C have a dedicated table. Gene TPM measures total abundance. To see the fraction of assigned RNA reads for each allele, add an indexed RNA alignment and the typed pair, or a JSON file of allele counts.
 
 ```sh
-flyby run --expression-tpm genes.tsv --rna-mode markers --rna-bam rna.bam \
+flyby run --expression-tpm genes.tsv --rna-bam rna.bam \
   --typed-alleles 'B*08:01,B*40:02' --hla-fasta hla_nuc.fasta -o out/typed
 ```
 
@@ -81,7 +81,7 @@ print(flyby.summary_markdown(sample))
 | Barcoded alignments | `--cell-bam cells.bam --cell-reference genome.fa` with cells | Count known alleles and discover candidate RNA mismatches. The optional FASTA enables a full scan. |
 | Sequence QC | `--reads reads.fastq.gz --contaminant-fasta markers.fa` | Sample base qualities, adapters and supplied nonhuman markers. Raw FASTQ alone provides QC. |
 
-Use a separate output directory per specimen and run. The default DNA model is WGS. Choose `--assay wes` or `--assay panel` for capture. Specify `--preservation ffpe` for fixation warnings and broader ranges. Supply `--tumor-sample` and `--normal-sample` for ambiguous VCF columns. Use `--purity 0.65` to condition estimates on an independent measurement.
+Use a separate output directory per specimen and run. The default DNA model is WGS. All eligible mutations enter the clonality fit by default, including noncoding variants. Choose `--assay wes` or `--assay panel` for capture. Specify `--preservation ffpe` for fixation warnings and broader ranges. Supply `--tumor-sample` and `--normal-sample` for ambiguous VCF columns. Use `--purity 0.65` to condition estimates on an independent measurement.
 
 ### Optional dependencies
 
@@ -90,7 +90,8 @@ Install only the extras you need, for example `python -m pip install -e '.[bam,p
 | Extra | Purpose |
 |---|---|
 | `bam` | Pysam for indexed BAM, CB barcodes, pileups and FASTQ |
-| `rna` | Pirlygenes panels, Pandas 3 and Trufflepig expression decomposition |
+| `rna` | Pirlygenes markers, cohort profiles and HPA background subtraction |
+| `trufflepig` | Optional external RNA decomposition and reference-calibrated tumor content |
 | `singlecell` | AnnData input. TSV and NumPy work in the base install. |
 | `parakeet` | Compiled CN grid, clonality and HLA lookup kernels |
 | `all` | All analysis extras |

@@ -269,8 +269,8 @@ class Settings:
     germline_max_sites: int = 20000
 
     def __post_init__(self):
-        if self.rna_mode not in {"auto", "markers"}:
-            raise ValueError("Expected RNA mode auto or markers")
+        if self.rna_mode not in {"auto", "markers", "trufflepig"}:
+            raise ValueError("Expected RNA mode auto, markers or trufflepig")
         if self.inferred_sex not in (None, "XX", "XY", "unknown"):
             raise ValueError("Expected XX, XY or unknown")
         if not all(

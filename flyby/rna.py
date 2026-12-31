@@ -1,9 +1,6 @@
-"""Lightweight RNA deconvolution and immune-activity context.
+"""Bulk RNA marker panels, cohort similarities and background expression.
 
-Runs independently of somatic variant calling (can execute in parallel with
-DNA screening). Delegates numeric purity & cancer-lineage deconvolution to
-``trufflepig.tumor_purity`` and curated TME/APM marker sets to ``pirlygenes`` when
-installed — intentionally omitting plotting, PDF rendering, and therapy recommendations.
+Default analysis is offline. Only explicit Trufflepig mode imports its reference model.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ from typing import Any
 from .common import open_text, validate_build
 from .hla import count_allele_reads_from_bam, curated_immune_escape_genes
 from .models import ImmuneGeneDisruption, Purity, RnaContextResult
+from .references import background_fractions, compare_cohorts
 
 # Compact built-in fallback marker panels used only when pirlygenes is not installed.
 FALLBACK_LINEAGE_PANELS: dict[str, tuple[str, ...]] = {
@@ -51,7 +49,7 @@ _ID_COLUMNS = ("gene_id", "ensembl_gene_id", "ensembl_id")
 def _gene_symbols() -> dict[str, str]:
     """Use Pirlygenes' offline index without loading a whole expression cohort."""
     try:
-        pg = importlib.import_module("pirlygenes")
+        pg = importlib.import_module("pirlygenes.load_dataset")
         frame = pg.get_data("ensembl-gene-index").dropna(subset=["ensembl_gene_id", "symbol"])
     except (ImportError, KeyError, ValueError, OSError):
         # Mixed tables still have useful explicit symbols in a base installation.
@@ -139,7 +137,7 @@ def panel_log2_score(tpm: Mapping[str, float], genes: Sequence[str]) -> float | 
     return round(statistics.fmean(vals), 4)
 
 
-def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: int = 200) -> dict[str, Any]:
+def _trufflepig(tpm: Mapping[str, float], cancer_type: str | None, min_genes: int = 200) -> dict[str, Any]:
     """Use Trufflepig's symbol-space decomposition and reference-calibrated purity independently."""
     decomp = importlib.import_module("trufflepig.expression_decomposition")
     common = importlib.import_module("trufflepig.common")
@@ -189,10 +187,10 @@ def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: 
 def marker_panels() -> dict[str, list[str]]:
     """Get the same markers for bulk RNA and cluster comparisons."""
     try:
-        pg = importlib.import_module("pirlygenes")
+        pg = importlib.import_module("pirlygenes.load_dataset")
     except ImportError:
         return {"immune": list(FALLBACK_IMMUNE_MARKERS), "fibroblast": list(FALLBACK_STROMAL_MARKERS)}
-    frame = pg.tme_markers_df()
+    frame = pg.get_data("tme-markers")
     return {str(cell): sorted(set(rows["Symbol"].str.upper())) for cell, rows in frame.groupby("Cell_Type")}
 
 
@@ -231,21 +229,21 @@ def _legacy_marker_hint(source: str, lead: str, families: list[str]) -> str | No
 def _lineage_panels():
     """Load small marker sets only. Keep shared programs separate from organ-specific markers."""
     try:
-        pg = importlib.import_module("pirlygenes.gene_sets_cancer")
-        compartments = pg.cancer_compartment_panels()
-        programs = pg.cancer_supertype_panels()
-        families = pg.cancer_family_panels_df()
-    except (ImportError, AttributeError):
+        pg = importlib.import_module("pirlygenes.load_dataset")
+        compartments = pg.get_data("cancer-compartment-panels")
+        programs = pg.get_data("cancer-supertype-panels")
+        families = pg.get_data("cancer-family-panels")
+    except (ImportError, KeyError, OSError):
         return "builtin", [
             ("family", _BUILTIN_LABELS[code], genes, (), ()) for code, genes in FALLBACK_LINEAGE_PANELS.items()
         ]
     panels = []
-    for kind, groups in (
-        ("compartment", compartments),
-        ("program", programs),
+    for kind, frame, label in (
+        ("compartment", compartments, "Compartment"),
+        ("program", programs, "Supertype"),
     ):
-        for name, genes in groups.items():
-            panels.append((kind, str(name), tuple(g.upper() for g in genes), (), ()))
+        for name, group in frame.groupby(label):
+            panels.append((kind, str(name), tuple(group["Symbol"].str.upper()), (), ()))
     for name, rows in families.groupby("Family"):
         symbols = rows["Symbol"].str.upper()
         roles = rows["role"]
@@ -317,7 +315,37 @@ def estimate_lineage(expression_tpm: Mapping[str, float] | str | Path) -> dict[s
         if isinstance(expression_tpm, (str, Path))
         else validated_tpm(expression_tpm)
     )
-    return _lineage(tpm)
+    return _rank_lineage(tpm) if len(tpm) >= 200 else _lineage(tpm)
+
+
+def _rank_lineage(tpm: Mapping[str, float]) -> dict[str, Any]:
+    lineage = _lineage(tpm)
+    if lineage["source"] == "pirlygenes":
+        try:
+            lineage["references"] = compare_cohorts(tpm)
+        except (ImportError, OSError, ValueError, KeyError) as exc:
+            lineage["references"] = {"status": "unavailable", "reason": str(exc), "matches": []}
+    return lineage
+
+
+def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: int = 200) -> dict[str, Any]:
+    """Rank local cohort profiles and subtract background once, independently of cohort count."""
+    lineage = _rank_lineage(tpm)
+    refs = lineage.get("references", {})
+    hint = cancer_type
+    if not hint and refs.get("status") == "leading":
+        hint = refs["matches"][0]["cohort"]
+    # A strong immune or stromal program could itself be malignant.
+    broad = [e for e in lineage["evidence"] if e["kind"] == "compartment"]
+    compartments = {e["panel"] for e in broad if broad[0]["score"] - e["score"] < 1}
+    try:
+        details = background_fractions(tpm, hint, compartments, min_genes)
+    except (ValueError, KeyError, OSError) as exc:
+        details = {"warnings": (f"Background RNA unresolved ({exc}).",)}
+    if refs.get("status") == "unavailable":
+        details["warnings"] = (*details.get("warnings", ()), f"Cohort ranking unavailable ({refs['reason']}).")
+    details["lineage"] = lineage
+    return details
 
 
 def contextualize_rna(
@@ -340,7 +368,7 @@ def contextualize_rna(
     expression_tpm
         Gene-level ``symbol -> TPM`` mapping or path to a TSV/CSV expression table.
     rna_mode
-        "markers" skips reference decomposition. "auto" tries it for sufficiently large tables.
+        "auto" uses local reference data, "markers" skips it, and "trufflepig" requests the external model.
     rna_bam
         Optional aligned tumor RNA BAM for allele-specific HLA 21-mer read counting.
     allele_sequences
@@ -354,8 +382,8 @@ def contextualize_rna(
         Lineage, RNA purity prior, TME/stromal/APM scores, and optional HLA RNA allele counts.
     """
     validate_build(genome_build)
-    if rna_mode not in {"auto", "markers"}:
-        raise ValueError("Expected RNA mode auto or markers")
+    if rna_mode not in {"auto", "markers", "trufflepig"}:
+        raise ValueError("Expected RNA mode auto, markers or trufflepig")
     if min_genes < 1:
         raise ValueError("Expected a positive minimum gene count")
     tpm = (
@@ -378,21 +406,31 @@ def contextualize_rna(
     details: dict[str, Any] = {}
     if not any(tpm.values()):
         details["warnings"] = ("All supplied expression values are zero. Check quantification and coverage.",)
-    elif rna_mode == "auto" and len(tpm) >= min_genes:
+    elif rna_mode != "markers" and len(tpm) >= min_genes:
         try:
-            details = decompose_rna(tpm, cancer_type_hint, min_genes)
-            if "background_fractions" in details:
-                source = "trufflepig"
+            if rna_mode == "trufflepig":
+                details = _trufflepig(tpm, cancer_type_hint, min_genes)
+                if "background_fractions" in details:
+                    source = "trufflepig"
+            else:
+                details = decompose_rna(tpm, cancer_type_hint, min_genes)
+                if "background_fractions" in details:
+                    source = "flyby_hpa"
         except ImportError:
-            details["warnings"] = ("Using marker scores only. Install 'flyby[rna]' for RNA decomposition.",)
+            extra = "trufflepig" if rna_mode == "trufflepig" else "rna"
+            details["warnings"] = (f"Using marker scores only. Install 'flyby[{extra}]' for RNA decomposition.",)
         except (ValueError, KeyError, IndexError, RuntimeError, OSError) as exc:
             details["warnings"] = (f"RNA decomposition unavailable ({exc}). Reporting marker scores only.",)
-    lineage = _lineage(tpm)
+    lineage = details.get("lineage") or _lineage(tpm)
     # A supplied type conditions the reference model. It must never become independent evidence.
     inferred_ct = details.get("type") if not cancer_type_hint else None
     purity_est = details.get("estimate")
     if source != "trufflepig" and not cancer_type_hint:
-        inferred_ct = lineage.get("type_hint")
+        refs = lineage.get("references", {})
+        if refs.get("status") == "leading" and lineage["status"] != "mixed":
+            inferred_ct = refs["matches"][0]["cohort"]
+        elif not refs.get("matches"):
+            inferred_ct = lineage.get("type_hint")
 
     if not any(g in tpm for g in curated):
         details["warnings"] = (

@@ -167,6 +167,31 @@ def _rna_tables(profile: TumorProfile) -> list[str]:
                     "cell types and cannot establish tissue of origin. [Panel evidence](lineage.tsv)",
                 ]
             )
+        refs = info.get("references", {})
+        if refs.get("matches"):
+            lines.extend(
+                [
+                    "",
+                    f"**RNA reference similarity** · {refs['status']} · {refs['compared']} cohorts compared.",
+                    "",
+                    "| Cohort | Similarity | Shared markers | Largest contributions |",
+                    "|---|---:|---:|---|",
+                ]
+            )
+            for match in refs["matches"]:
+                lines.append(
+                    f"| `{match['cohort']}` | {match['similarity']:.3f} | "
+                    f"{match['shared']} | {', '.join(match['support'])} |"
+                )
+            lines.extend(
+                [
+                    "",
+                    "Similarity measures shared expression patterns. It is not a probability of origin. "
+                    "[Reference matches](rna_cohorts.tsv)",
+                ]
+            )
+        elif refs.get("status") == "insufficient":
+            lines.extend(["", "Too little shared marker signal to rank RNA reference cohorts."])
     return lines
 
 
@@ -311,6 +336,10 @@ def summary_markdown(p: TumorProfile) -> str:
                 f"RNA tumor content **{r.rna_purity_estimate:.0%}**{interval} "
                 f"({r.rna_purity_confidence} confidence). This estimate depends on the assumed lineage."
             )
+        elif r.background_fractions:
+            lines.append("Background subtraction only. Tumor RNA content remains unresolved.")
+        elif r.lineage.get("references", {}).get("matches"):
+            lines.append("Marker and cohort comparisons only. Tumor RNA content remains unresolved.")
         elif r.source != "trufflepig":
             lines.append("Marker scores only. RNA tumor content was not estimated.")
         if r.background_fractions:
@@ -463,6 +492,7 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
     write_mhc_allele_status_json(p.hla_immune, root / "mhc_allele_status.json")
     if p.rna_context and p.rna_context.lineage:
         write_table(root / "lineage.tsv", p.rna_context.lineage["evidence"])
+        write_table(root / "rna_cohorts.tsv", p.rna_context.lineage.get("references", {}).get("matches", ()))
     write_table(root / "mutations.tsv", mutation_table(p))
     if p.rna_context and p.rna_context.variant_counts:
         dna = {v.mutation_id for v in p.mutations}

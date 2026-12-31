@@ -17,7 +17,7 @@ import mhcgnomes
 
 from .cn import canonical_chrom, lookup_segment, normal_cn_for_interval, resolve_tumor_sample_column
 from .common import MAX_NORMAL_VAF, open_text, parse_info_map
-from .loci import gene_loci
+from .loci import GRCH37_IMMUNE_LOCI, GRCH38_IMMUNE_LOCI, gene_loci
 from .models import AnnotatedSv, CopyNumberResult, SvEvent
 
 
@@ -25,6 +25,13 @@ def is_mhc_gene_symbol(symbol: str) -> bool:
     """Return True when ``symbol`` parses as a known MHC gene via ``mhcgnomes``."""
     parsed = mhcgnomes.parse(symbol, raise_on_error=False)
     return isinstance(parsed, mhcgnomes.Gene)
+
+
+def _is_hla_locus(symbol: str) -> bool:
+    # APM genes like B2M parse as MHC genes but are not human HLA loci.
+    if symbol in GRCH38_IMMUNE_LOCI or symbol in GRCH37_IMMUNE_LOCI:
+        return symbol.startswith("HLA-")
+    return is_mhc_gene_symbol(symbol)
 
 
 _BND_MATE_RE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
@@ -349,7 +356,7 @@ def annotate_svs(
         hit_genes_sorted = tuple(sorted(set(hit_genes)))
         immune_impact: str | None = None
         if hit_genes_sorted:
-            if any(is_mhc_gene_symbol(g) for g in hit_genes_sorted):
+            if any(_is_hla_locus(g) for g in hit_genes_sorted):
                 immune_impact = f"hla_locus_disruption:{','.join(hit_genes_sorted)}"
             elif "CD274" in hit_genes_sorted or "PDCD1LG2" in hit_genes_sorted:
                 immune_impact = f"checkpoint_sv:{','.join(hit_genes_sorted)}"

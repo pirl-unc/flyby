@@ -292,3 +292,117 @@ def test_germline_x_baf_swap_and_gc(tmp_path):
     from flyby import purity_evidence
 
     assert purity_evidence(p)["estimates"][0]["qc"]["status"] == "fail"
+
+
+def test_rna_bam_only_cli_and_screen_preserve_provisional_counts(tmp_path):
+    import json
+
+    import flyby
+    from flyby.cli import main
+
+    b = bam(tmp_path / "rna.bam", [A] * 25 + [B] * 5, chrom="6", start=29942001)
+    refs = tmp_path / "refs.fa"
+    refs.write_text(f">HLA-A*01:01\n{A}\n>HLA-A*02:01\n{B}\n")
+    args = ["--rna-bam", str(b), "--hla-fasta", str(refs), "--backend", "numpy"]
+    out = tmp_path / "rna.json"
+    assert main(["rna", *args, "-o", str(out)]) == 0
+    ctx = json.loads(out.read_text())
+    assert ctx["read_qc"]["primary_reads"] == 30
+    assert ctx["hla_rna_counts"] == {}
+    assert sorted(ctx["provisional_hla_rna_counts"].values()) == [5, 25]
+    screen = tmp_path / "screen.yaml"
+    assert main(["screen", *args, "-o", str(screen)]) == 0
+    result = flyby.run(screen_result=flyby.load_screen_yaml(screen), expression_tpm={"B2M": 4})
+    assert len(result.hla_immune.alleles) == 2 and all(a.inferred for a in result.hla_immune.alleles)
+    assert not any("Add gene TPM" in w for w in result.warnings)
+    assert sorted(a.rna_reads for a in result.hla_immune.alleles) == [5, 25]
+    assert all(a["status"] == "unresolvable" for a in result.hla_immune.to_vaxrank_mhc_allele_status()["alleles"])
+    untyped = flyby.screen(rna_bam=b, infer_hla=False)
+    assert untyped.rna_context.gene_tpm == {}
+    assert "Bulk RNA expression unavailable" in flyby.summary_markdown(flyby.run(screen_result=untyped))
+    with pytest.raises(ValueError, match="same file"):
+        flyby.run(tumor_bam=b, rna_bam=b)
+
+
+def test_overlap_removal_must_follow_primary_and_mapq_filters(tmp_path):
+    """A discarded mate must never absorb the base quality of a usable primary alignment."""
+    pysam = pytest.importorskip("pysam")
+    path = tmp_path / "split.bam"
+    with pysam.AlignmentFile(str(path), "wb", header={"SQ": [{"SN": "1", "LN": 500}]}) as out:
+        for mate in (0, 1):
+            for i in range(30):
+                read = pysam.AlignedSegment()
+                read.query_name = f"fragment{i}"
+                read.query_sequence = "T" * 50
+                read.query_qualities = [35] * 50
+                read.flag = 147 if mate else (99 | 2048 if i < 10 else 99)
+                read.reference_id = read.next_reference_id = 0
+                read.reference_start = 10 * mate
+                read.next_reference_start = 10 * (1 - mate)
+                read.template_length = -60 if mate else 60
+                read.cigarstring = "50M"
+                read.mapping_quality = 0 if not mate and 10 <= i < 20 else 60
+                out.write(read)
+    pysam.index(str(path))
+    # Ten split pairs, ten low-MAPQ mates and ten ordinary overlapping pairs.
+    assert pileup_counts(path, [Variant("1", 25, "A", "T")])["bulk"]["chr1:25:A:T"] == (30, 30)
+
+
+def test_cell_hla_batches_keep_their_own_barcodes(tmp_path):
+    from flyby.hla_typing import cell_allele_counts
+
+    path = bam(
+        tmp_path / "batches.bam",
+        [A] * 4096 + [B] * 2,
+        chrom="chr6",
+        start=29_942_010,
+        barcodes=["first"] * 4096 + ["last"] * 2,
+    )
+    counts = cell_allele_counts(path, PANEL, {"first", "last"}, genome_build="GRCh38", backend="numpy")
+    assert counts == {"first": {"HLA-A*01:01": 4096, "HLA-A*02:01": 0}, "last": {"HLA-A*01:01": 0, "HLA-A*02:01": 2}}
+
+
+def test_precounted_alleles_skip_only_covered_alignments(tmp_path, monkeypatch):
+    from flyby import pipeline
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("redundant HLA pass")
+
+    monkeypatch.setattr(pipeline, "hla_from_alignments", unexpected)
+    path = bam(tmp_path / "tumor.bam", [A], start=29_942_010, chrom="chr6")
+    p = run(tumor_bam=path, scan_depth=False, hla_dna_counts={"A*01:01": 8, "A*02:01": 25})
+    assert [a.dna_reads for a in p.hla_immune.alleles] == [8, 25]
+
+
+def test_ipd_headers_and_samtools_with_unprefixed_and_alt_contigs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from flyby import hla, load_hla_panel
+
+    panel = tmp_path / "ipd.fa"
+    panel.write_text(f">HLA:HLA00001 A*01:01:01:01 {len(A)} bp\n{A}\n")
+    assert load_hla_panel(panel, ["A*01:01"]) == {"HLA-A*01:01": A}
+    regions = []
+
+    def unavailable(*args):
+        raise ImportError
+
+    def samtools(args, **kwargs):
+        assert args[:2] == ["samtools", "view"] and "-T" in args
+        if "-H" in args:
+            return SimpleNamespace(stdout="@SQ\tSN:6\tLN:35000000\n@SQ\tSN:chr6_GL000250v2_alt\tLN:50000\n")
+        regions.append(args[-1])
+        return SimpleNamespace(stdout="r\t0\t6\t100\t30\t60M\t*\t0\t0\t" + A + "\t*\n")
+
+    monkeypatch.setattr(hla, "alignment", unavailable)
+    monkeypatch.setattr(hla.subprocess, "run", samtools)
+    assert list(hla.iter_bam_region_sequences("x.cram", "chr6:100-120", reference_filename="ref.fa")) == [A, A]
+    assert regions == ["6:100-120", "chr6_GL000250v2_alt"]
+
+
+def test_three_alleles_in_a_cluster_keep_counts_without_a_split():
+    data = small_matrix()
+    counts = {"A*01:01": 500, "A*02:01": 450, "A*03:01": 1}
+    rows = profile_cells(data, hla={data.cells[0]: counts}).alleles
+    assert len(rows) == 3 and sum(row["count"] for row in rows) == 951
+    assert all(row["fraction"] is None for row in rows)

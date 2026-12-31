@@ -34,3 +34,15 @@ Run the scripts in a fresh working directory with Flyby installed and one BLAS t
 The 10,000-variant run at 80% took 8.1 s and 148 MiB peak process memory. The synthetic model deliberately resembles the inference model. More noise, sparse BAF or uncertain multiplicity can greatly change the error.
 
 [controls.py](../benchmarks/controls.py) tests flat diploid profiles with and without BAF, 20 seeds per condition, σ of 0.035, 0.08 and 0.14. The prototype assigned purity in 81 of 120 draws (seeds 3100–3119). Revised code left all 120 independent draws unresolved and labelled them no clear tumor signal (seeds 9100–9119). Separate idealized 1,000-site simulations flagged carryover in 0, 19, 20, 20 and 20 of 20 trials at 0%, 0.5%, 1%, 3% and 5% admixture. Those trials omitted background sequencing error and cannot establish index hopping. Neither test measures clinical performance.
+
+## RNA reference checks in 0.2.4
+
+On the COLO829 r26 gene table (20,464 genes), Flyby compared 142 of 144 Pirlygenes 6.5.3 profiles on shared markers. SKCM ranked first without a hint. The HPA background model assigned 0.36% of RNA to immune cells and 6.32% to stroma, leaving 93.32%. A separate Trufflepig run with an SKCM hint left 93.1% and estimated RNA tumor content at 72.5% with low confidence. The two residuals measure subtraction. They cannot validate RNA purity.
+
+On one Mac, reading the table, ranking profiles and estimating background took 2.0–5.8 seconds on first use in three processes and a median 0.23 seconds across six subsequent calls in one process. These measurements exclude interpreter startup and package import. The optional Trufflepig model was not loaded. Two local joint reruns with saved CN segments took 19 and 26 seconds including report writes. They reproduced the saved CN, SV, clonality, HLA, immune gene and MHC status files byte for byte. Neither run measures fresh depth processing or demonstrates an end-to-end speedup.
+
+With the local reference bundle available, run `python benchmarks/rna_references.py` to reproduce a synthetic retrieval test. It retains each marker with probability 0.75 and mixes cohort, immune and stromal expression with weights 0.75, 0.15 and 0.10. The input profile appeared first for 127 of 144 cohorts and among the first five for 141 of 144. These samples reuse the reference data. The exercise checks ranking under perturbation and gives no estimate of accuracy on independent tumors.
+
+## Checks in 0.2.5
+
+See the [audit and regression index](audit.md) and [RNA validation](rna-validation.md). On the local macOS worker, three warm no-hint calls to `contextualize_rna` on the 20,464-gene COLO829 r26 mapping averaged 0.062 seconds. The first in-process run with supplied HLA counts and report writing took 5.52 seconds. Both timings exclude input TPM parsing and alignment scans.

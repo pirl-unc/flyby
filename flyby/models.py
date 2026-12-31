@@ -442,6 +442,14 @@ class RnaContextResult:
     residual_fraction: float | None = None
     purity_range: tuple[float, float] | None = None
     warnings: tuple[str, ...] = ()
+    provisional_hla_rna_counts: dict[str, int] = field(default_factory=dict)
+    # One (depth, ALT) pair per observed site. Absent sites have no read evidence.
+    variant_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    lineage: dict[str, Any] = field(default_factory=dict)
+    hla_rna_libraries: dict[str, dict[str, int]] = field(default_factory=dict)
+    analysis_mode: str | None = None
+    analysis_min_genes: int | None = None
+    analysis_cell_line_cutoff: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -459,13 +467,18 @@ class ScreenResult:
     warnings: tuple[str, ...] = ()
 
     genome_build: str = "GRCh38"
+    sample_id: str = "tumor"
+    # A missing count is distinct from a missing allele in the genotype.
+    typed_alleles: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "flyby.screen.v1",
+            "sample_id": self.sample_id,
             "genome_build": self.genome_build,
             "patient_id": self.patient_id,
             "cn_preliminary": self.cn_preliminary.to_dict() if self.cn_preliminary else None,
+            "typed_alleles": list(self.typed_alleles),
             "hla_dna_counts": dict(self.hla_dna_counts),
             "normal_hla_dna_counts": dict(self.normal_hla_dna_counts),
             "rna_context": self.rna_context.to_dict() if self.rna_context else None,

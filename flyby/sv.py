@@ -17,7 +17,7 @@ import mhcgnomes
 
 from .cn import canonical_chrom, lookup_segment, normal_cn_for_interval, resolve_tumor_sample_column
 from .common import MAX_NORMAL_VAF, open_text, parse_info_map
-from .loci import gene_loci
+from .loci import GRCH37_IMMUNE_LOCI, GRCH38_IMMUNE_LOCI, gene_loci
 from .models import AnnotatedSv, CopyNumberResult, SvEvent
 
 
@@ -25,6 +25,13 @@ def is_mhc_gene_symbol(symbol: str) -> bool:
     """Return True when ``symbol`` parses as a known MHC gene via ``mhcgnomes``."""
     parsed = mhcgnomes.parse(symbol, raise_on_error=False)
     return isinstance(parsed, mhcgnomes.Gene)
+
+
+def _is_hla_locus(symbol: str) -> bool:
+    # APM genes like B2M parse as MHC genes but are not human HLA loci.
+    if symbol in GRCH38_IMMUNE_LOCI or symbol in GRCH37_IMMUNE_LOCI:
+        return symbol.startswith("HLA-")
+    return is_mhc_gene_symbol(symbol)
 
 
 _BND_MATE_RE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
@@ -228,39 +235,44 @@ def annotate_svs(
         raise ValueError("Expected purity in (0, 1]")
 
     segments = cn_result.segments if cn_result else ()
-    by_chrom: dict[str, list[int]] = defaultdict(list)
+    # Cluster either breakend. An event contributes only one vote to a
+    # local group even when both ends lie within the same window.
+    by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for idx, ev in enumerate(events):
-        if (ev.normal_vaf or 0) < MAX_NORMAL_VAF:
-            by_chrom[canonical_chrom(ev.chrom1)].append(idx)
+        if (ev.normal_vaf or 0) >= MAX_NORMAL_VAF:
+            continue
+        by_chrom[canonical_chrom(ev.chrom1)].append((ev.pos1, idx))
+        if not ev.is_unmated:
+            by_chrom[canonical_chrom(ev.chrom2)].append((ev.pos2, idx))
 
     cluster_labels: dict[int, tuple[str, str]] = {}
-    for chrom, indices in by_chrom.items():
-        groups: list[list[int]] = []
-        for i in sorted(indices, key=lambda i: events[i].pos1):
-            if not groups or events[i].pos1 - events[groups[-1][0]].pos1 > cluster_window_bp:
+    strength: dict[int, tuple[bool, int]] = {}
+    for chrom, ends in sorted(by_chrom.items()):
+        groups: list[list[tuple[int, int]]] = []
+        for pos, idx in sorted(ends):
+            if not groups or pos - groups[-1][0][0] > cluster_window_bp:
                 groups.append([])
-            groups[-1].append(i)
+            groups[-1].append((pos, idx))
         for number, group in enumerate(groups, 1):
-            if len(group) < 4:
+            members = {i for _, i in group}
+            if len(members) < 4:
                 continue
-            members = [events[i] for i in group]
-            ends = [
-                pos
-                for e in members
-                for c, pos in ((e.chrom1, e.pos1), (e.chrom2, e.pos2))
-                if canonical_chrom(c) == chrom
-            ]
-            lo, hi = min(ends), max(ends)
+            lo, hi = group[0][0], group[-1][0]
             states = {
                 seg.cn_total
                 for seg in segments
                 if canonical_chrom(seg.chrom) == chrom and seg.start < hi and seg.end >= lo
             }
-            # Clustered simple deletions alone do not suggest shattering.
-            mixed = len({e.svtype for e in members}) > 1 or any(e.svtype == "INV" for e in members)
-            label = "chromothripsis_candidate" if mixed and len(states) > 1 else "clustered_breakpoints"
-            for i in group:
-                cluster_labels[i] = (f"CL_{chrom}_{number}", label)
+            # Inversions or opposing DEL/DUP orientations plus a local
+            # copy-number change are required for this exploratory flag.
+            kinds = {events[i].svtype for i in members}
+            complex_cn = ("INV" in kinds or {"DEL", "DUP"} <= kinds) and len(states) > 1
+            label = "chromothripsis_candidate" if complex_cn else "clustered_breakpoints"
+            rank = (complex_cn, len(members))
+            for i in members:
+                if i not in strength or rank > strength[i]:
+                    strength[i] = rank
+                    cluster_labels[i] = (f"CL_{chrom}_{number}", label)
 
     if purity is None:
         purity = cn_result.purity if cn_result and cn_result.purity_identifiable else None
@@ -349,7 +361,7 @@ def annotate_svs(
         hit_genes_sorted = tuple(sorted(set(hit_genes)))
         immune_impact: str | None = None
         if hit_genes_sorted:
-            if any(is_mhc_gene_symbol(g) for g in hit_genes_sorted):
+            if any(_is_hla_locus(g) for g in hit_genes_sorted):
                 immune_impact = f"hla_locus_disruption:{','.join(hit_genes_sorted)}"
             elif "CD274" in hit_genes_sorted or "PDCD1LG2" in hit_genes_sorted:
                 immune_impact = f"checkpoint_sv:{','.join(hit_genes_sorted)}"

@@ -163,3 +163,13 @@ def test_normal_supported_stop_and_missing_allele_are_not_somatic_loss():
     gene = next(g for g in result.immune_genes if g.gene == "B2M")
     assert "normal_support" in gene.summary and not gene.disrupted
     assert all(a.dna_fraction is None and "dna_frac" not in a.evidence_note for a in result.alleles)
+
+
+def test_low_positive_tpm_never_rounds_to_absence(tmp_path):
+    run(expression_tpm={"B2M": 0.00009, "TAP1": 0.03, "TAP2": 0}, output_dir=tmp_path)
+    with (tmp_path / "immune_genes.tsv").open() as f:
+        rows = {row["gene"]: row for row in csv.DictReader(f, delimiter="\t")}
+    for gene, value in (("B2M", 0.00009), ("TAP1", 0.03)):
+        assert rows[gene]["expression"] == "low"
+        assert float(rows[gene]["rna_tpm"]) == float(rows[gene]["summary"].removeprefix("tpm=")) == value
+    assert rows["TAP2"]["expression"] == "undetected"

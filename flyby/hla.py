@@ -326,7 +326,8 @@ def curated_immune_escape_genes() -> dict[str, str]:
     """Return ``gene_symbol -> category`` from ``pirlygenes`` (with compact stdlib fallback)."""
     mapping: dict[str, str] = {}
     try:
-        pg = importlib.import_module("pirlygenes")
+        pg = importlib.import_module("pirlygenes.load_dataset")
+        frame = pg.get_data("gene-sets")
         category_order = (
             ("MHC1_presentation", "mhc1_apm"),
             ("MHC2_presentation", "mhc2_apm"),
@@ -335,9 +336,9 @@ def curated_immune_escape_genes() -> dict[str, str]:
             ("Immune_escape", "immune_escape"),
         )
         for pg_cat, label in category_order:
-            for sym in sorted(pg.gene_set_symbols(pg_cat)):
+            for sym in sorted(frame.loc[frame["Category"] == pg_cat, "Symbol"]):
                 mapping.setdefault(str(sym).upper(), label)
-    except ImportError:
+    except (ImportError, OSError, KeyError):
         fallback = {
             "HLA-A": "mhc1_apm",
             "HLA-B": "mhc1_apm",
@@ -373,6 +374,61 @@ def curated_immune_escape_genes() -> dict[str, str]:
     return mapping
 
 
+def reconcile_rna_counts(
+    libraries: Mapping[str, Mapping[str, int]], minimum: int, *, typed_alleles: Sequence[str] = ()
+) -> tuple[dict[str, int], list[dict[str, Any]], list[str]]:
+    """Pool only complete pairs without convincing reversals of the favored allele."""
+    by_gene: dict[str, set[str]] = {}
+    normalized: dict[str, dict[str, int]] = {}
+    for name, counts in libraries.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(counts, Mapping) or not counts:
+            raise ValueError("Expected named libraries of allele counts")
+        normalized[name] = values = {}
+        for raw, count in counts.items():
+            if type(count) is not int or count < 0:
+                raise ValueError("Expected nonnegative integer allele counts")
+            allele, gene = normalize_allele(raw)
+            by_gene.setdefault(gene, set()).add(allele)
+            values[allele] = values.get(allele, 0) + count
+    # The observed libraries may cover only a subset of the typed panel.
+    for raw in typed_alleles:
+        allele, gene = normalize_allele(raw)
+        if gene in by_gene:
+            by_gene[gene].add(allele)
+    pooled: dict[str, int] = {}
+    rows, conflicts = [], []
+    for gene, members in sorted(by_gene.items()):
+        pair = sorted(members)
+        totals = dict.fromkeys(pair, 0)
+        directions = set()
+        for name, values in normalized.items():
+            observed = [a for a in pair if a in values]
+            complete = len(observed) == len(pair) == 2
+            depth = sum(values[a] for a in observed)
+            if complete and depth >= minimum:
+                # Score test of equal shares. Require a practical 60:40 difference too.
+                delta = values[pair[0]] - values[pair[1]]
+                if abs(delta) >= 0.2 * depth and delta**2 > 1.96**2 * depth:
+                    directions.add(delta > 0)
+            for a in observed:
+                if complete or len(pair) == 1:
+                    totals[a] += values[a]
+                rows.append(
+                    dict(
+                        gene=gene,
+                        library=name,
+                        allele=a,
+                        reads=values[a],
+                        share=values[a] / depth if complete and depth >= minimum else None,
+                    )
+                )
+        if len(directions) > 1:
+            conflicts.append(gene)
+        elif len(pair) == 1 or (len(pair) == 2 and any(members <= v.keys() for v in normalized.values())):
+            pooled.update(totals)
+    return pooled, rows, conflicts
+
+
 def profile_hla(
     typed_alleles: Sequence[str] = (),
     *,
@@ -401,6 +457,8 @@ def profile_hla(
     somatic HLA/APM SNVs/indels, and focal HLA/immune-locus SVs. Never fabricates
     ``intact`` calls for heterozygous alleles lacking allelic read support.
     """
+    if min_allele_reads < 1:
+        raise ValueError("min_allele_reads must be positive")
     loci = gene_loci(genome_build, gene_intervals)
     mhc_c, mhc_s, mhc_e = GRCH38_MHC_REGION if genome_build.upper().startswith("GRCH38") else GRCH37_MHC_REGION
     segments = cn_result.segments if cn_result is not None else ()
@@ -449,7 +507,7 @@ def profile_hla(
     allele_calls: list[HlaAlleleCall] = []
     for gene, alleles in sorted(by_gene.items()):
         unique_alleles = list(dict.fromkeys(alleles))
-        is_het = len(unique_alleles) >= 2
+        typed_pair = len(unique_alleles) == 2 and not inferred
         g_reg = loci.get(gene)
         g_seg = lookup_segment(segments, g_reg[0], g_reg[1] - 1, g_reg[2]) if (segments and g_reg) else None
         g_cn_tot = g_seg.cn_total if g_seg is not None else None
@@ -480,30 +538,23 @@ def profile_hla(
         n_dna_tot = sum(norm_n_dna.get(a, 0) for a in unique_alleles)
         rna_tot = sum(norm_rna.get(a, 0) for a in unique_alleles)
 
-        paired_dna = is_het and all(x in norm_dna for x in unique_alleles)
-        paired_normal = is_het and all(x in norm_n_dna for x in unique_alleles)
-        paired_rna = is_het and all(x in norm_rna for x in unique_alleles)
+        # Gate fractions at their source so the caller, report and Vaxrank
+        # all see the same evidence. Keep raw counts even below threshold.
+        dna_ok = dna_tot >= min_allele_reads and all(x in norm_dna for x in unique_alleles)
+        normal_ok = n_dna_tot >= min_allele_reads and all(x in norm_n_dna for x in unique_alleles)
+        rna_ok = rna_tot >= min_allele_reads and all(x in norm_rna for x in unique_alleles)
         for a in unique_alleles:
-            d_cnt = norm_dna.get(a, 0)
-            nd_cnt = norm_n_dna.get(a, 0)
-            r_cnt = norm_rna.get(a, 0)
-            d_frac = (d_cnt / dna_tot) if paired_dna and dna_tot > 0 else None
-            nd_frac = (nd_cnt / n_dna_tot) if paired_normal and n_dna_tot > 0 else None
-            r_frac = (r_cnt / rna_tot) if paired_rna and rna_tot > 0 else None
+            d_frac = norm_dna[a] / dna_tot if typed_pair and dna_ok else None
+            nd_frac = norm_n_dna[a] / n_dna_tot if typed_pair and normal_ok else None
+            r_frac = norm_rna[a] / rna_tot if typed_pair and rna_ok else None
 
             # Normalize tumor DNA allelic fraction against matched-normal baseline if available.
             adj_d_frac = d_frac
-            if d_frac is not None and nd_frac is not None and n_dna_tot >= min_allele_reads and 0.05 < nd_frac < 0.95:
+            if d_frac is not None and nd_frac is not None and 0.05 < nd_frac < 0.95:
                 adj_d_frac = d_frac * (1 - nd_frac) / (d_frac * (1 - nd_frac) + (1 - d_frac) * nd_frac)
 
             allele_cn: float | None = None
-            if (
-                is_het
-                and dna_tot >= min_allele_reads
-                and adj_d_frac is not None
-                and g_cn_tot is not None
-                and purity is not None
-            ):
+            if adj_d_frac is not None and g_cn_tot is not None and purity is not None:
                 allele_cn = max(
                     0.0, (adj_d_frac * (2.0 * (1.0 - purity) + purity * g_cn_tot) - (1.0 - purity)) / max(purity, 1e-4)
                 )
@@ -511,30 +562,26 @@ def profile_hla(
             status = "intact"
             note_parts: list[str] = []
 
-            dna_ok = dna_tot >= min_allele_reads and all(x in norm_dna for x in unique_alleles)
-            rna_ok = rna_tot >= min_allele_reads and all(x in norm_rna for x in unique_alleles)
             if inferred:
                 note_parts.append("provisional_reference_match")
             if g_svs or g_muts:
                 note_parts.append("unphased_locus_event")
             if inferred:
                 status = "unassessed"
+            elif len(unique_alleles) > 2:
+                status = "unassessed"
+                note_parts.append("ambiguous_typing_more_than_two_alleles")
             elif g_cn_tot == 0:
                 status = "lost_dna"
                 note_parts.append("homozygous_deletion")
-            elif (
-                is_het
-                and dna_ok
-                and adj_d_frac is not None
-                and (
-                    (allele_cn is not None and allele_cn < 0.45)
-                    or (g_seg and g_seg.loh and adj_d_frac < 0.25)
-                    or adj_d_frac < loh_dna_fraction_threshold
-                )
+            elif adj_d_frac is not None and (
+                (allele_cn is not None and allele_cn < 0.45)
+                or (g_seg and g_seg.loh and adj_d_frac < 0.25)
+                or adj_d_frac < loh_dna_fraction_threshold
             ):
                 status = "lost_dna"
                 note_parts.append("allelic_imbalance")
-            elif is_het and rna_ok and r_frac is not None and r_frac < silenced_rna_fraction_threshold:
+            elif r_frac is not None and r_frac < silenced_rna_fraction_threshold:
                 status = "silenced_rna"
                 note_parts.append("relative_rna_depletion")
             elif not dna_ok and not rna_ok:
@@ -566,7 +613,7 @@ def profile_hla(
                     dna_fraction=d_frac,
                     rna_fraction=r_frac,
                     normal_fraction=nd_frac,
-                    allele_copy_number=round(allele_cn, 3) if allele_cn is not None and dna_ok else None,
+                    allele_copy_number=round(allele_cn, 3) if allele_cn is not None else None,
                 )
             )
 
@@ -621,7 +668,7 @@ def profile_hla(
         if set(muts) & normal_supported:
             summary_bits.append("normal_support")
         if tpm is not None:
-            summary_bits.append(f"tpm={tpm:.1f}")
+            summary_bits.append(f"tpm={tpm:g}")
 
         immune_rows.append(
             ImmuneGeneDisruption(
@@ -634,7 +681,7 @@ def profile_hla(
                 homozygous_deletion=homdel,
                 somatic_variants=muts,
                 disrupting_svs=svs,
-                rna_tpm=round(tpm, 3) if tpm is not None else None,
+                rna_tpm=tpm,
                 potential_disruption=disrupted,
                 potential_loss_of_function=lof,
                 expressed_variants=tuple(m for m in muts if m in transcribed),

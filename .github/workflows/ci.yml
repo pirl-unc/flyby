@@ -29,3 +29,23 @@ jobs:
         run: ./lint.sh
       - name: Run tests
         run: ./test.sh
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify installed package outside the checkout
+        run: |
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/dist"
+          python -m venv "$RUNNER_TEMP/runtime"
+          source "$RUNNER_TEMP/runtime/bin/activate"
+          cd "$RUNNER_TEMP"
+          unset PYTHONPATH
+          python -m pip install dist/flyby-*.whl
+          python -m pip check
+          python "$GITHUB_WORKSPACE/tests/check_wheel.py"
+          python -m pip install 'argcomplete>=3'
+          python "$GITHUB_WORKSPACE/tests/check_wheel.py" --completion

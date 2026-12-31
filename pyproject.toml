@@ -36,13 +36,14 @@ parakeet = [
 rna = [
     "pirlygenes>=6.5.0",
     "pandas>=3,<4",
-    "pirl-trufflepig>=1.33.0",
 ]
+trufflepig = ["pirlygenes>=6.5.0", "pandas>=3,<4", "pirl-trufflepig>=1.33.0"]
 bam = [
     "pysam>=0.22",
 ]
 singlecell = ["anndata>=0.10", "pandas>=3,<4"]
 all = [
+    "argcomplete>=3",
     "anndata>=0.10",
     "parakeet>=2.1.0,<3",
     "pirlygenes>=6.5.0",
@@ -50,7 +51,9 @@ all = [
     "pirl-trufflepig>=1.33.0",
     "pysam>=0.22",
 ]
+completion = ["argcomplete>=3"]
 dev = [
+    "argcomplete>=3",
     "pytest>=8",
     "ruff>=0.8",
     "ty>=0.0.1a1",
@@ -85,3 +88,6 @@ python-version = "3.11"
 
 [tool.ty.src]
 include = ["flyby"]
+
+[tool.setuptools.package-data]
+flyby = ["data/*.npz"]

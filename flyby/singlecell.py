@@ -301,7 +301,7 @@ def profile_cells(
                 allele=name,
                 count=n,
                 total=denom,
-                fraction=round(n / denom, 4) if denom and measured >= 2 else None,
+                fraction=round(n / denom, 4) if denom and measured == 2 else None,
             )
         )
     result = CellProfile(

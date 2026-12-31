@@ -296,6 +296,10 @@ def merge_variants(records: Iterable[Variant]) -> tuple[Variant, ...]:
         key = v.mutation_id
         prior = unique.get(key)
         if prior:
+            # Equal records add no observations. Multiple effects still need the
+            # normal sorted union, even when both inputs list them identically.
+            if len(v.effects) <= 1 and prior == v:
+                continue
             # A deeper winning record must not hide conflicting shallower duplicates.
             for row in (prior, v):
                 for assay, depth, alt in (

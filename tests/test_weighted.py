@@ -55,3 +55,19 @@ def test_weighted_fit_keeps_flags_per_allele_and_detects_single_sample_duplicate
     assert all(v.is_coding == (int(v.mutation_id) % 2 == 0) for v in result.variants)
     with pytest.raises(ValueError, match="Duplicate"):
         clonality.fit_clonality(rows + rows[:1], backend="numpy")
+
+
+def test_sparse_high_copy_fit_matches_numpy_with_missing_samples():
+    rows = [
+        ClonalityRow(f"m{i:03d}", sample, 45, 4 + i % 20, 2, 18 if i == 0 else 2, 1, 0.75)
+        for i in range(150)
+        for sample in ("one", "two")
+        if sample == "one" or i % 7 == 0
+    ]
+    kwargs = dict(num_clusters=3, num_grid_points=45, num_restarts=2, seed=20)
+    expected = clonality.fit_clonality(rows, backend="numpy", **kwargs)
+    actual = clonality.fit_clonality(rows[::-1], backend="auto", **kwargs)
+    assert actual.variants == expected.variants
+    assert actual.elbo == pytest.approx(expected.elbo, rel=1e-9, abs=1e-4)
+    assert actual.fit_health == expected.fit_health
+    assert len(actual.variants) == len(rows)

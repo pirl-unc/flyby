@@ -160,12 +160,12 @@ def usable_alignment(read: Any) -> bool:
     return not read.flag & 0xF04 and read.mapping_quality >= 20
 
 
-def _target_windows(intervals: Iterable[tuple[int, int]]):
+def _target_windows(intervals: Iterable[tuple[int, int]], *, max_gap: int = 1000):
     """Share one indexed seek for nearby targets. Retain the individual intervals."""
     group: list[tuple[int, int]] = []
     stop = 0
     for start, end in sorted(set(intervals)):
-        if group and (start > stop + 1000 or end - group[0][0] > 100_000 or len(group) >= 1024):
+        if group and (start > stop + max_gap or end - group[0][0] > 100_000 or len(group) >= 1024):
             yield group
             group = []
             stop = 0
@@ -176,7 +176,10 @@ def _target_windows(intervals: Iterable[tuple[int, int]]):
 
 
 def _target_depth(bam, name: str, intervals: list[tuple[int, int]]):
-    for group in _target_windows(intervals):
+    # A CRAM seek can repeatedly decode the same slice for adjacent targets.
+    # Bridge short gaps, keeping both span and number of intervals bounded.
+    gap = 10_000 if getattr(bam, "is_cram", False) else 1000
+    for group in _target_windows(intervals, max_gap=gap):
         ends = list(itertools.accumulate((b for _, b in group), max))
         totals = [0] * len(group)
         for read in bam.fetch(name, group[0][0], ends[-1]):
@@ -351,6 +354,24 @@ def _add_molecule_votes(
             support[cell][allele] += 1
 
 
+def _pileup_windows(variants: Sequence[Variant], *, cram: bool = False):
+    """Anchor each bounded seek on a requested site, including across round-number boundaries."""
+    positions: dict[int, list[Variant]] = defaultdict(list)
+    chrom = ""
+    start = previous = 0
+    span = 100_000 if cram else 10_000
+    for v in sorted(variants, key=lambda v: (v.chrom, v.pos)):
+        if positions and (v.chrom != chrom or v.pos - start >= span or v.pos - previous >= 10_000):
+            yield chrom, positions
+            positions = defaultdict(list)
+        if not positions:
+            chrom, start = v.chrom, v.pos
+        positions[v.pos - 1].append(v)
+        previous = v.pos
+    if positions:
+        yield chrom, positions
+
+
 def pileup_counts(
     path: str | Path,
     variants: Sequence[Variant],
@@ -368,13 +389,9 @@ def pileup_counts(
         return {}
     with alignment(path, reference_filename) as bam:
         names = reference_names(bam)
-        ordered = sorted(variants, key=lambda v: (v.chrom, v.pos))
-        for (chrom, _), group in itertools.groupby(ordered, key=lambda v: (v.chrom, (v.pos - 1) // 10000)):
+        for chrom, positions in _pileup_windows(variants, cram=bam.is_cram):
             if chrom not in names:
                 continue
-            positions: dict[int, list[Variant]] = defaultdict(list)
-            for v in group:
-                positions[v.pos - 1].append(v)
             for col in bam.pileup(
                 names[chrom],
                 min(positions),

@@ -116,7 +116,6 @@ def hla_expression(profile: TumorProfile) -> dict[str, dict[str, Any]]:
     """Separate measured gene abundance from relative support among two typed alleles."""
     measured = {g.gene: g.rna_tpm for g in profile.hla_immune.immune_genes}
     expression = profile.rna_context.gene_tpm if profile.rna_context else {}
-    minimum = profile.metadata.get("settings", {}).get("min_allele_reads", 20)
     calls = profile.hla_immune.alleles
     conflicts = profile.qc.get("hla_rna_conflicts", [])
     genes = set(conflicts) | {"HLA-A", "HLA-B", "HLA-C"} | {a.gene for a in calls if a.rna_reads is not None}
@@ -124,7 +123,6 @@ def hla_expression(profile: TumorProfile) -> dict[str, dict[str, Any]]:
     for gene in sorted(genes):
         alleles = [a for a in calls if a.gene == gene]
         counts = {a.allele: a.rna_reads for a in alleles}
-        total = sum(v for v in counts.values() if v is not None)
         shares = {}
         if gene in conflicts:
             status = "discordant libraries"
@@ -136,11 +134,11 @@ def hla_expression(profile: TumorProfile) -> dict[str, dict[str, Any]]:
             status = "requires two distinct alleles"
         elif any(v is None for v in counts.values()):
             status = "missing counts"
-        elif total < max(1, minimum):
+        elif any(a.rna_fraction is None for a in alleles):
             status = "insufficient reads"
         else:
             status = "measured"
-            shares = {k: v / total for k, v in counts.items() if v is not None}
+            shares = {a.allele: a.rna_fraction for a in alleles if a.rna_fraction is not None}
         result[gene] = {
             "tpm": expression.get(gene, measured.get(gene)),
             "counts": counts,
@@ -528,7 +526,9 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
     write_mhc_allele_status_json(p.hla_immune, root / "mhc_allele_status.json")
     if p.rna_context and p.rna_context.hla_rna_libraries:
         minimum = p.metadata.get("settings", {}).get("min_allele_reads", 20)
-        _, rows, _ = reconcile_rna_counts(p.rna_context.hla_rna_libraries, minimum)
+        _, rows, _ = reconcile_rna_counts(
+            p.rna_context.hla_rna_libraries, minimum, typed_alleles=[a.allele for a in p.hla_immune.alleles]
+        )
         write_table(root / "hla_rna_libraries.tsv", rows)
     if p.rna_context and p.rna_context.lineage:
         write_table(root / "lineage.tsv", p.rna_context.lineage["evidence"])

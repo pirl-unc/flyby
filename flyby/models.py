@@ -468,6 +468,8 @@ class ScreenResult:
 
     genome_build: str = "GRCh38"
     sample_id: str = "tumor"
+    # A missing count is distinct from a missing allele in the genotype.
+    typed_alleles: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -476,6 +478,7 @@ class ScreenResult:
             "genome_build": self.genome_build,
             "patient_id": self.patient_id,
             "cn_preliminary": self.cn_preliminary.to_dict() if self.cn_preliminary else None,
+            "typed_alleles": list(self.typed_alleles),
             "hla_dna_counts": dict(self.hla_dna_counts),
             "normal_hla_dna_counts": dict(self.normal_hla_dna_counts),
             "rna_context": self.rna_context.to_dict() if self.rna_context else None,

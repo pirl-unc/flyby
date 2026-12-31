@@ -88,7 +88,7 @@ TSV coordinates use 1-based inclusive positions, except cell window positions wh
 | `hla` | `allele gene status inferred` label the call. `dna_reads normal_dna_reads rna_reads` are discriminating reads. `dna_fraction normal_fraction rna_fraction` compare measured alleles at the locus. `locus_cn_total locus_cn_minor` also appear as `chr6p_cn_total chr6p_cn_minor` for compatibility. `allele_copy_number somatic_variants disrupting_svs evidence_note` give conditional dosage and unphased evidence. |
 | `cells` | `cell cluster` map barcodes to fixed cluster IDs. |
 | `cell_expression`, `cell_markers` | `cluster gene log2_fold` compare pseudobulks. Expression includes `cpm` (counts per million). Markers report up to 25 positively shifted genes. |
-| `cell_alleles` | `cluster gene allele count total fraction` describe assigned reads within a locus. |
+| `cell_alleles` | `cluster gene allele count total fraction` describe assigned reads within a locus. Fractions require exactly two measured alleles in that cluster and a positive total. |
 | `cell_windows` | `cluster chrom start end genes median_log2_fold` describe relative shifts across consecutive expressed genes. |
 | `cell_variants` | `cluster mutation_id covered positive other_covered other_positive enriched` use counts of cells with measured coverage and ALT support inside and outside each group. |
 | `cell_membership` | `cell cluster seed_or_recruitment_round marker_fraction supporting_sites` describe expression and variant evidence. Membership is exploratory. |

@@ -398,3 +398,11 @@ def test_ipd_headers_and_samtools_with_unprefixed_and_alt_contigs(tmp_path, monk
     monkeypatch.setattr(hla.subprocess, "run", samtools)
     assert list(hla.iter_bam_region_sequences("x.cram", "chr6:100-120", reference_filename="ref.fa")) == [A, A]
     assert regions == ["6:100-120", "chr6_GL000250v2_alt"]
+
+
+def test_three_alleles_in_a_cluster_keep_counts_without_a_split():
+    data = small_matrix()
+    counts = {"A*01:01": 500, "A*02:01": 450, "A*03:01": 1}
+    rows = profile_cells(data, hla={data.cells[0]: counts}).alleles
+    assert len(rows) == 3 and sum(row["count"] for row in rows) == 951
+    assert all(row["fraction"] is None for row in rows)

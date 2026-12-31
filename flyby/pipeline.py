@@ -83,6 +83,7 @@ def screen_dna(
         patient_id=patient_id,
         genome_build=genome_build,
         cn_preliminary=cn_prelim,
+        typed_alleles=tuple(allele_sequences or ()),
         hla_dna_counts=t_counts,
         normal_hla_dna_counts=n_counts,
         rna_context=None,
@@ -99,6 +100,7 @@ def as_screen(profile: TumorProfile) -> ScreenResult:
         genome_build=profile.genome_build,
         cn_preliminary=profile.cn,
         rna_context=profile.rna_context,
+        typed_alleles=tuple(a.allele for a in typed),
         hla_dna_counts={a.allele: a.dna_reads for a in typed if a.dna_reads is not None},
         normal_hla_dna_counts={a.allele: a.normal_dna_reads for a in typed if a.normal_dna_reads is not None},
         warnings=profile.warnings,
@@ -158,6 +160,10 @@ def load_screen_yaml(path: str | Path) -> ScreenResult:
                     raise ValueError("Expected [depth, ALT] for each screened RNA variant")
             rna["variant_counts"] = {k: tuple(v) for k, v in counts.items()}
             data["rna_context"] = RnaContextResult(**rna)
+        typed = data.get("typed_alleles", [])
+        if not isinstance(typed, list) or not all(isinstance(a, str) and a.strip() for a in typed):
+            raise ValueError("Expected a list of typed alleles in the screen")
+        data["typed_alleles"] = tuple(typed)
         data["warnings"] = tuple(data.get("warnings", ()))
         return ScreenResult(**data)
     except (TypeError, KeyError, AttributeError) as exc:
@@ -732,18 +738,24 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             if any(type(v) is not int or v < 0 for v in raw.values()):
                 raise ValueError("Expected nonnegative integer allele counts")
             libraries, trans = {}, raw
+    saved = src.screen_result.typed_alleles if src.screen_result else ()
     conflicts: list[str] = []
     library_alleles = set()
     warnings = [w for w in warnings if not w.startswith("Discordant HLA RNA libraries for ")]
     if libraries:
-        trans, rows, conflicts = reconcile_rna_counts(libraries, cfg.min_allele_reads)
+        trans, rows, conflicts = reconcile_rna_counts(
+            libraries, cfg.min_allele_reads, typed_alleles=src.typed_alleles or (*saved, *dna, *normal)
+        )
         library_alleles = {row["allele"] for row in rows}
         if conflicts:
             warnings.append(
                 f"Discordant HLA RNA libraries for {', '.join(conflicts)}. "
                 "Withheld pooled imbalance and silencing calls. Check library identity and mapping bias."
             )
-    alleles = tuple(src.typed_alleles or sorted(set(dna) | set(normal) | set(trans) | library_alleles))
+    # Reuse even completely unmeasured alleles. A new explicit genotype
+    # supersedes the screen. Otherwise include any newly measured loci.
+    measured = sorted(set(dna) | set(normal) | set(trans) | library_alleles)
+    alleles = tuple(src.typed_alleles or dict.fromkeys((*saved, *measured)))
     inferred = False
     supplied = {"tumor": bool(dna), "normal": bool(normal), "rna": bool(trans or libraries)}
     hla_paths = {k: path for k, path in paths.items() if not supplied.get(k)}

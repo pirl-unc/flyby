@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import random
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -159,6 +160,38 @@ def usable_alignment(read: Any) -> bool:
     return not read.flag & 0xF04 and read.mapping_quality >= 20
 
 
+def _target_windows(intervals: Iterable[tuple[int, int]]):
+    """Share one indexed seek for nearby targets. Retain the individual intervals."""
+    group: list[tuple[int, int]] = []
+    stop = 0
+    for start, end in sorted(set(intervals)):
+        if group and (start > stop + 1000 or end - group[0][0] > 100_000 or len(group) >= 1024):
+            yield group
+            group = []
+            stop = 0
+        group.append((start, end))
+        stop = max(stop, end)
+    if group:
+        yield group
+
+
+def _target_depth(bam, name: str, intervals: list[tuple[int, int]]):
+    for group in _target_windows(intervals):
+        ends = list(itertools.accumulate((b for _, b in group), max))
+        totals = [0] * len(group)
+        for read in bam.fetch(name, group[0][0], ends[-1]):
+            if not usable_alignment(read) or read.reference_end is None:
+                continue
+            # The prefix maximum keeps nested intervals searchable.
+            for i in range(bisect_right(ends, read.reference_start), len(group)):
+                start, end = group[i]
+                if start >= read.reference_end:
+                    break
+                totals[i] += read.get_overlap(start, end)
+        for (start, end), count in zip(group, totals, strict=True):
+            yield start, end, count / (end - start)
+
+
 def alignment_depth(
     path: str | Path,
     *,
@@ -173,18 +206,21 @@ def alignment_depth(
     with alignment(path, reference_filename) as bam:
         names = reference_names(bam)
         if targets:
+            intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            lengths = dict(zip(bam.references, bam.lengths, strict=True))
             with open_text(targets) as f:
                 for line in f:
                     if line.startswith(("#", "track", "browser")) or not line.strip():
                         continue
                     raw, s, e, *_ = line.split()
                     chrom, start, end = canonical_chrom(raw), int(s), int(e)
-                    if chrom not in names or not 0 <= start < end:
+                    if chrom not in names or not 0 <= start < end <= lengths[names[chrom]]:
                         raise ValueError(f"Invalid or missing BED target {line.strip()}")
-                    bases = sum(
-                        r.get_overlap(start, end) for r in bam.fetch(names[chrom], start, end) if usable_alignment(r)
-                    )
-                    depth[chrom, start, end] = bases / (end - start)
+                    intervals[chrom].append((start, end))
+                    depth[chrom, start, end] = 0.0
+            for chrom, spans in intervals.items():
+                for start, end, value in _target_depth(bam, names[chrom], spans):
+                    depth[chrom, start, end] = value
         else:
             for chrom, name in names.items():
                 if chrom not in NUCLEAR_CHROMS:
@@ -429,9 +465,12 @@ def supplement_counts(
         r.update(pileup_counts(rna, unmeasured, reference_filename=reference_filename).get("bulk", {}))
     out = []
     for v in variants:
+        if v.mutation_id not in t and v.mutation_id not in n and v.mutation_id not in r:
+            out.append(v)
+            continue
         # Only a new tumor measurement should replace FORMAT/AF. Its integer
         # counts may have been rounded from the original fraction.
-        tumor_counts = t.get(v.mutation_id) if v.alt_count is None else None
+        tumor_counts = t.get(v.mutation_id) if v.alt_count is None or v.depth is None else None
         d, a = tumor_counts or (v.depth, v.alt_count)
         nd, na = n.get(v.mutation_id, (v.normal_depth, v.normal_alt))
         rd, ra = r.get(v.mutation_id, (v.rna_depth, v.rna_alt))
@@ -469,17 +508,30 @@ def candidate_cell_snvs(
             for line in f:
                 if line.strip() and not line.startswith(("#", "track", "browser")):
                     c, a, b, *_ = line.split()
+                    if not 0 <= int(a) < int(b):
+                        raise ValueError(f"Invalid BED target {line.strip()}")
                     intervals[canonical_chrom(c)].append((int(a), int(b)))
     with alignment(bam_path, reference) as bam, pysam.FastaFile(str(reference)) as fasta:
         names = reference_names(fasta)
-        for chrom, name in reference_names(bam).items():
-            if chrom not in NUCLEAR_CHROMS:
+        contigs = reference_names(bam)
+        if targets and intervals.keys() - contigs.keys():
+            raise ValueError("Missing target chromosome in alignment")
+        for chrom, name in contigs.items():
+            if chrom not in NUCLEAR_CHROMS or (targets and chrom not in intervals):
                 continue
             if chrom not in names or bam.get_reference_length(name) != fasta.get_reference_length(names[chrom]):
                 raise ValueError(f"Missing or inconsistent reference for {chrom}")
             start = -1
             bases = ""
-            spans = sorted(intervals[chrom]) if targets else [(0, bam.get_reference_length(name))]
+            length = bam.get_reference_length(name)
+            spans: list[tuple[int, int]] = []
+            for left, right in sorted(intervals[chrom]) if targets else [(0, length)]:
+                if right > length:
+                    raise ValueError(f"BED target exceeds {chrom} length")
+                if spans and left <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+                else:
+                    spans.append((left, right))
             columns = (col for a, b in spans for col in bam.pileup(name, a, b, **_PILEUP_OPTIONS))
             for col in columns:
                 if col.nsegments < 6:

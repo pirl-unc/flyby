@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from .cn import canonical_chrom
-from .common import open_text
+from .common import open_text, read_count
 from .hla import curated_immune_escape_genes, normalize_allele
 from .models import CellData as CellData
 from .models import CellProfile as CellProfile
@@ -190,11 +190,15 @@ def profile_cells(
         raise ValueError("Invalid or unknown cluster label")
     if tumor_cluster and tumor_cluster == reference_cluster:
         raise ValueError("Tumor and reference must differ")
+
+    def filtered_counts(depth: int, alt: int) -> tuple[int, int]:
+        d, h = read_count(depth, "cell depth"), read_count(alt, "cell ALT count")
+        if h > d:
+            raise ValueError("Invalid counts for cell: ALT count exceeds depth")
+        return d, h if h >= min_alt and h >= d * min_vaf else 0
+
     variants = {
-        cell: {
-            key: (d, h if h < 0 or h > d or (h >= min_alt and h >= d * min_vaf) else 0) for key, (d, h) in obs.items()
-        }
-        for cell, obs in (variants or {}).items()
+        cell: {key: filtered_counts(d, h) for key, (d, h) in obs.items()} for cell, obs in (variants or {}).items()
     }
     if (set(variants) | set(hla or {})) - set(cells):
         raise ValueError("Unmatched cell barcodes")
@@ -285,8 +289,7 @@ def profile_cells(
     by_allele: Counter[tuple[str, str, str]] = Counter()
     for cell, alleles in (hla or {}).items():
         for allele, n in alleles.items():
-            if n < 0:
-                raise ValueError("Negative HLA count")
+            n = read_count(n, "cell HLA count")
             name, gene = normalize_allele(allele)
             totals_by_gene[assignments[cell], gene] += n
             by_allele[assignments[cell], gene, name] += n

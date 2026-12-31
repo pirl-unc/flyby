@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .common import canonical_chrom
+from .common import canonical_chrom, read_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,11 +33,14 @@ class Variant:
         object.__setattr__(self, "alt", self.alt.upper())
         if self.pos < 1 or not self.chrom or not self.ref or not self.alt or self.ref == self.alt:
             raise ValueError("Expected a distinct REF and ALT and a positive 1-based position")
-        for d, a in (
-            (self.depth, self.alt_count),
-            (self.normal_depth, self.normal_alt),
-            (self.rna_depth, self.rna_alt),
-        ):
+        for depth, alt in (("depth", "alt_count"), ("normal_depth", "normal_alt"), ("rna_depth", "rna_alt")):
+            d, a = getattr(self, depth), getattr(self, alt)
+            if d is not None and type(d) is not int:
+                d = read_count(d, depth)
+                object.__setattr__(self, depth, d)
+            if a is not None and type(a) is not int:
+                a = read_count(a, alt)
+                object.__setattr__(self, alt, a)
             if (d is not None and d < 0) or (a is not None and (d is None or not 0 <= a <= d)):
                 raise ValueError("Expected 0 <= allele count <= depth")
         if self.vaf is None and self.depth and self.alt_count is not None:
@@ -218,6 +221,14 @@ class SvEvent:
     normal_vaf: float | None = None
     mate_id: str | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "support_reads", read_count(self.support_reads, "SV support"))
+        if self.normal_support is not None:
+            object.__setattr__(self, "normal_support", read_count(self.normal_support, "normal SV support"))
+        for fraction in (self.vaf, self.normal_vaf):
+            if fraction is not None and not 0 <= fraction <= 1:
+                raise ValueError("Invalid SV allele fraction")
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -377,6 +388,10 @@ class ClonalityRow:
     minor_cn: int
     purity: float
     is_coding: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ref_counts", read_count(self.ref_counts, "REF count"))
+        object.__setattr__(self, "alt_counts", read_count(self.alt_counts, "ALT count"))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

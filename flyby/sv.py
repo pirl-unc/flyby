@@ -77,30 +77,32 @@ def parse_sv_vcf(
     hdr: list[str] = []
     tumor_col = 0
     events: list[SvEvent] = []
+    unnamed: dict[str, int] = defaultdict(int)
 
     with open_text(path) as fh:
         for line in fh:
             if line.startswith("#CHROM"):
                 hdr = line.rstrip("\r\n").split("\t")
                 if len(hdr) >= 10:
+                    names = hdr[9:]
+                    if len(set(names)) != len(names):
+                        raise ValueError("Duplicate sample names in SV VCF header")
                     tumor_col = resolve_tumor_sample_column(
-                        hdr[9:], tumor_sample=tumor_sample, normal_sample=normal_sample
+                        names, tumor_sample=tumor_sample, normal_sample=normal_sample
                     )
-                    normal_col = next(
-                        (
+                    if normal_sample:
+                        normal_col = names.index(normal_sample)
+                        if normal_col == tumor_col:
+                            raise ValueError("Tumor and normal samples must differ")
+                    else:
+                        controls = [
                             i
-                            for i, n in enumerate(hdr[9:])
-                            if i != tumor_col
-                            and (
-                                n == normal_sample
-                                if normal_sample
-                                else any(k in n.lower() for k in ("normal", "blood", "germline"))
-                            )
-                        ),
-                        None,
-                    )
-                    if normal_sample and normal_col is None:
-                        raise ValueError("Tumor and normal samples must differ")
+                            for i, name in enumerate(names)
+                            if i != tumor_col and any(k in name.lower() for k in ("normal", "blood", "germline"))
+                        ]
+                        if len(controls) > 1:
+                            raise ValueError("Ambiguous SV VCF controls. Specify normal_sample or --normal-sample.")
+                        normal_col = controls[0] if controls else None
                 elif tumor_sample or normal_sample:
                     raise ValueError("No samples in SV VCF")
                 continue
@@ -116,16 +118,34 @@ def parse_sv_vcf(
             chrom1 = canonical_chrom(chrom1_raw)
             pos1 = int(pos1_s)
             svtype = info.get("SVTYPE", "").upper()
+            if svtype == ".":
+                svtype = ""
+            # Mixed call sets may include SNVs, non-variant blocks and spanning
+            # deletion placeholders. None describes a new structural junction.
+            if alt.upper() in {".", "*", "<NON_REF>", "<*>", _ref.upper()} and not svtype:
+                continue
+            if "," in alt:
+                if not svtype and all(
+                    a in {"*", "<NON_REF>", "<*>"} or (a.isalpha() and len(a) == len(_ref)) for a in alt.split(",")
+                ):
+                    continue
+                raise ValueError(f"Split multiallelic SVs before profiling ({chrom1}:{pos1})")
             if not svtype:
                 if alt.startswith("<") and alt.endswith(">"):
                     svtype = alt[1:-1].split(":", 1)[0].upper()
                 elif "[" in alt or "]" in alt:
                     svtype = "BND"
-                else:
+                elif alt.startswith(".") or alt.endswith("."):
+                    svtype = "SGL"
+                elif alt.isalpha() and len(alt) != len(_ref):
                     svtype = "INS" if len(alt) > len(_ref) else "DEL"
+                else:
+                    continue
 
             chrom2 = canonical_chrom(info["CHR2"]) if "CHR2" in info else chrom1
             pos2 = int(info["END"]) if "END" in info else pos1
+            if "END" not in info and svtype == "DEL" and alt.isalpha():
+                pos2 += len(_ref) - len(alt)
             is_unmated = svtype == "SGL"
 
             mate_match = _BND_MATE_RE.search(alt)
@@ -134,6 +154,9 @@ def parse_sv_vcf(
                 pos2 = int(mate_match.group(2))
             elif svtype == "BND" and "CHR2" not in info and "END" not in info:
                 is_unmated = True
+
+            if min(pos1, pos2) < 1:
+                raise ValueError(f"Expected positive SV positions for {sv_id}")
 
             support = 0
             vaf: float | None = None
@@ -156,16 +179,21 @@ def parse_sv_vcf(
                 fmap = dict(zip(fmt, svals, strict=False))
                 if "HP" in fmap and fmap["HP"] not in ("", "."):
                     haplotype = fmap["HP"]
-                if vaf is None and "VAF" in fmap and fmap["VAF"] not in ("", "."):
-                    try:
-                        vaf = float(fmap["VAF"].split(",")[0])
-                    except ValueError:
-                        pass
                 measured, frac = _sv_counts(fmap)
                 if measured is not None:
                     support = measured
-                if vaf is None:
+                elif fmap.get("DP") == "0" or fmap.get("AD") == "0,0":
+                    support = 0
+                elif len(hdr) > 10 and fmap.get("GT") in {"0/0", "0|0", "0", "./.", ".|.", "."}:
+                    # Site-wide SUPPORT can come entirely from another sample.
+                    support = 0
+                # FORMAT is specimen-specific. INFO may describe a pooled cohort.
+                if fmap.get("VAF") not in (None, "", "."):
+                    vaf = float(fmap["VAF"].split(",")[0])
+                elif frac is not None:
                     vaf = frac
+                elif len(hdr) > 10:
+                    vaf = None
             normal_alt = normal_vaf = None
             if len(cols) >= 10 and {"NAD", "NDP"} <= fmap.keys():
                 normal_alt, normal_vaf = _sv_counts({"AD": fmap["NAD"], "DP": fmap["NDP"]})
@@ -180,9 +208,13 @@ def parse_sv_vcf(
                 raise ValueError(f"Invalid normal SV VAF for {sv_id}")
             if support < min_support:
                 continue
+            if sv_id == ".":
+                stem = f"{svtype}_{chrom1}_{pos1}_{chrom2}_{pos2}"
+                unnamed[stem] += 1
+                sv_id = stem if unnamed[stem] == 1 else f"{stem}_{unnamed[stem]}"
             events.append(
                 SvEvent(
-                    sv_id=sv_id if sv_id != "." else f"{svtype}_{chrom1}_{pos1}",
+                    sv_id=sv_id,
                     chrom1=chrom1,
                     pos1=pos1,
                     chrom2=chrom2,

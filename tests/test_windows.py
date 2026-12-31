@@ -64,3 +64,26 @@ def test_cn_missing_gc_zero_tumor_and_invalid_grid():
         profile_cn(bins, segmentation_penalty=np.nan)
     with pytest.raises(ValueError, match="one log2 ratio"):
         segment_chromosome_bins(bins, [1])
+
+
+@pytest.mark.parametrize("max_sites", [1, 20000])
+def test_germline_repeats_and_split_alleles_cannot_fake_baf(tmp_path, monkeypatch, max_sites):
+    from flyby import reads
+
+    sites = tmp_path / "germline.vcf"
+    sites.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        + "1\t10\t.\tA\tG\t.\tPASS\t.\n" * 3
+        + "1\t20\t.\tA\tC\t.\tPASS\t.\nchr1\t20\t.\tA\tG\t.\tPASS\t.\n"
+    )
+
+    def counts(path, variants, **kwargs):
+        assert [v.pos for v in variants] == [10]
+        return {"bulk": {v.mutation_id: (30, 15) for v in variants}}
+
+    monkeypatch.setattr(reads, "pileup_counts", counts)
+    bins, stats = reads.germline_evidence(
+        [DepthBin("1", 0, 100, 30.0, 30.0)], sites, "normal", "tumor", max_sites=max_sites
+    )
+    assert stats["n_hets"] == 1
+    assert bins[0].minor_baf is None

@@ -68,3 +68,19 @@ def test_reference_cache_is_content_keyed_and_does_not_share_counts():
     assert _reference_words.cache_info().hits == hits + 1
     panel["HLA-A*01:01"] = "C" * 50
     assert not infer_hla_candidates(reads, panel)
+
+
+def test_fasta_cache_isolated_by_file_version_and_selection(tmp_path):
+    from flyby.hla_typing import _read_panel, load_hla_panel
+
+    path = tmp_path / "hla.fa"
+    path.write_text(">HLA:001 HLA-B*08:01\nACGT\n>HLA:002 B*40:02\nCGTT\n")
+    before = load_hla_panel(path)
+    assert set(before) == {"HLA-B*08:01", "HLA-B*40:02"}
+    hits = _read_panel.cache_info().hits
+    before.clear()
+    assert len(load_hla_panel(path)) == 2
+    assert _read_panel.cache_info().hits == hits + 1
+    assert load_hla_panel(path, ["B*08:01"]) == {"HLA-B*08:01": "ACGT"}
+    path.write_text(">HLA:003 B*08:01\nTGTCA\n")
+    assert load_hla_panel(path) == {"HLA-B*08:01": "TGTCA"}

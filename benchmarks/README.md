@@ -43,3 +43,10 @@ counts against the Python reference. Use `--memory` in a separate run since
 allocation tracing changes timings. The depth script reports load time,
 selected preprocessing stages and total CN timing and checks against NumPy.
 Label targeted scans, small slices and whole genomes separately.
+
+For per-stage I/O counts, run `python benchmarks/reads.py indexed.bam --targets intervals.bed --sites sites.vcf.gz`.
+Use `--reference` for CRAM, `--normal` with `--germline` for BAF, or a text
+file of cell barcodes via `--barcodes` with a FASTA reference for single-cell
+discovery. Omitting targets runs depth over the whole alignment. The script
+counts htslib fetch and pileup requests, not physical disk seeks. Use the HLA
+benchmark separately to isolate locus extraction and typing.

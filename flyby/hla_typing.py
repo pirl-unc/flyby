@@ -29,7 +29,19 @@ CLASS_II = {"HLA-DRB1", "HLA-DQA1", "HLA-DQB1", "HLA-DPA1", "HLA-DPB1"}
 
 def load_hla_panel(path: str | Path, alleles: Sequence[str] = (), *, include_class_ii: bool = False) -> dict[str, str]:
     """Accept IPD-IMGT/HLA or allele-labelled FASTA. Prefer the longest two-field representative."""
-    selected = {normalize_allele(x)[0] for x in alleles}
+    source = Path(path).absolute()
+    stat = source.stat()
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    selected = frozenset(normalize_allele(x)[0] for x in alleles)
+    # No mutable mapping escapes the cache, and only reference files are cached.
+    return _read_panel(source, identity, selected, include_class_ii).copy()
+
+
+@lru_cache(maxsize=4)
+def _read_panel(
+    path: Path, identity: tuple[int, ...], selected: frozenset[str], include_class_ii: bool
+) -> dict[str, str]:
+    """Key the FASTA parse by file identity and requested allele set."""
     genes = CLASS_I | CLASS_II if include_class_ii else CLASS_I
     prefixes = tuple(a.removeprefix("HLA-").rstrip("NLSCAQ") for a in selected) or tuple(g[4:] + "*" for g in genes)
     refs: dict[str, str] = {}
@@ -46,7 +58,7 @@ def load_hla_panel(path: str | Path, alleles: Sequence[str] = (), *, include_cla
                     raise ValueError("Missing allele in FASTA header")
                 ipd = fields[0].startswith("HLA:")
                 candidate = fields[1] if ipd else fields[0]
-                if ipd and not candidate.startswith(prefixes):
+                if ipd and not candidate.removeprefix("HLA-").startswith(prefixes):
                     key = None
                     continue
                 try:
@@ -289,7 +301,10 @@ def hla_from_alignments(
                 inferred = infer_hla_candidates(chain((first,), seqs), choices, min_reads=min_reads)
                 if inferred:
                     selected.update(inferred)
-                    warnings.append(f"Provisional {gene} matches from {label}. Confirm with independent typing.")
+                    note = f"Provisional {gene} matches from {label}. Confirm with independent typing."
+                    if len(inferred) == 1:
+                        note += " Only one candidate resolved. This does not establish homozygosity or allele loss."
+                    warnings.append(note)
         refs = {a: panel[a] for a in selected if a in panel}
         if label == "cells":
             selected.update(refs)

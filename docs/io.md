@@ -4,6 +4,8 @@
 
 Supply independent sources from the same specimen and genome build. See the [CLI and Python reference](reference.md) for option names and a screen round trip. The patient ID groups results and the sample ID identifies the specimen. A VCF column selector is independent of the sample ID. Use explicit column names for paired calls. Without an explicit normal, the small variant reader uses a unique control labelled normal, blood or germline. Other columns do not supply matched control evidence. Flyby reads GRCh38 by default. Use `--genome-build GRCh37` for GRCh37. Numeric contigs and their `chr` equivalents are interchangeable. There is no liftover.
 
+Python and JSON read counts must be nonnegative integers. Python accepts NumPy integer scalars and converts them to built-in integers for reports. Use mean depths for coverage bins and TPM for expression. Those inputs can be fractional.
+
 ### DNA
 
 - Depth JSON accepts a list or an object with a `bins` list. Each record has `chrom`, `start`, `end`, `tumor_depth` and `normal_depth`. Optional fields include `gc_fraction`, `minor_baf` (0 to 0.5) and `n_het_snps`. Supply sorted, nonoverlapping 0-based half-open intervals. See the [example shard](../tests/fixtures/real_melanoma_shard_cn_bins.json).

@@ -21,7 +21,7 @@ import mhcgnomes
 import numpy as np
 
 from .cn import lookup_segment, resolve_array_backend
-from .common import MAX_NORMAL_VAF, alignment, validate_build
+from .common import MAX_NORMAL_VAF, alignment, read_count, validate_build
 from .loci import GeneIntervals, gene_loci
 from .models import AnnotatedSv, CopyNumberResult, HlaAlleleCall, HlaImmuneResult, ImmuneGeneDisruption
 from .variants import TRUNCATING, Variant, read_variants, variants_by_gene
@@ -420,8 +420,7 @@ def reconcile_rna_counts(
             raise ValueError("Expected named libraries of allele counts")
         normalized[name] = values = {}
         for raw, count in counts.items():
-            if type(count) is not int or count < 0:
-                raise ValueError("Expected nonnegative integer allele counts")
+            count = read_count(count, "HLA RNA count")
             allele, gene = normalize_allele(raw)
             by_gene.setdefault(gene, set()).add(allele)
             values[allele] = values.get(allele, 0) + count
@@ -515,8 +514,6 @@ def profile_hla(
     )
     normal_supported = {v.mutation_id for v in variants if (v.normal_vaf or 0) >= MAX_NORMAL_VAF}
     transcribed = {v.mutation_id for v in variants if (v.rna_alt or 0) >= 2}
-    if any(n < 0 for counts in (dna_counts, normal_dna_counts, rna_counts) for n in (counts or {}).values()):
-        raise ValueError("Allele counts must be nonnegative")
     svs_by_gene: dict[str, list[AnnotatedSv]] = {}
     for asv in annotated_svs:
         if (asv.event.normal_vaf or 0) >= MAX_NORMAL_VAF:
@@ -528,15 +525,15 @@ def profile_hla(
     norm_dna: dict[str, int] = {}
     for raw_a, cnt in (dna_counts or {}).items():
         canon, _ = normalize_allele(raw_a)
-        norm_dna[canon] = norm_dna.get(canon, 0) + int(cnt)
+        norm_dna[canon] = norm_dna.get(canon, 0) + read_count(cnt, "HLA allele count")
     norm_n_dna: dict[str, int] = {}
     for raw_a, cnt in (normal_dna_counts or {}).items():
         canon, _ = normalize_allele(raw_a)
-        norm_n_dna[canon] = norm_n_dna.get(canon, 0) + int(cnt)
+        norm_n_dna[canon] = norm_n_dna.get(canon, 0) + read_count(cnt, "HLA allele count")
     norm_rna: dict[str, int] = {}
     for raw_a, cnt in (rna_counts or {}).items():
         canon, _ = normalize_allele(raw_a)
-        norm_rna[canon] = norm_rna.get(canon, 0) + int(cnt)
+        norm_rna[canon] = norm_rna.get(canon, 0) + read_count(cnt, "HLA allele count")
 
     by_gene: dict[str, list[str]] = {}
     for raw_a in typed_alleles or sorted(set(norm_dna) | set(norm_n_dna) | set(norm_rna)):

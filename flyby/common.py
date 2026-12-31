@@ -2,6 +2,7 @@
 
 import gzip
 from functools import lru_cache
+from numbers import Integral
 from pathlib import Path
 from typing import IO, Any
 
@@ -10,6 +11,15 @@ import yaml
 from .settings import BUILDS as BUILDS
 
 MAX_NORMAL_VAF = 0.10
+
+
+def read_count(value: object, field: str = "read count") -> int:
+    """Keep integer evidence exact, including NumPy scalars, through JSON and YAML."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, Integral) and not isinstance(value, bool) and int(value) >= 0:
+        return int(value)
+    raise ValueError(f"Expected a nonnegative integer for {field}, got {value!r}")
 
 
 def validate_build(build: str) -> str:

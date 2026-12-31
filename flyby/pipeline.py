@@ -14,7 +14,7 @@ from .cn import (
     load_depth_bins_json,
     profile_cn,
 )
-from .common import MAX_NORMAL_VAF, dump_yaml, open_text, validate_build, write_document
+from .common import MAX_NORMAL_VAF, dump_yaml, open_text, read_count, validate_build, write_document
 from .evidence import clonality_rows, estimate_purity, purity_snvs, sample_qc
 from .hla import count_allele_reads_from_bam, profile_hla, reconcile_rna_counts
 from .hla_typing import cell_allele_counts, hla_from_alignments
@@ -744,11 +744,11 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     if src.hla_rna_counts is not None:
         raw: Mapping[str, Any] = src.hla_rna_counts
         if any(isinstance(v, Mapping) for v in raw.values()):
-            libraries = dict(raw)
+            if not all(isinstance(v, Mapping) for v in raw.values()):
+                raise ValueError("Expected named libraries of allele counts")
+            libraries = {name: {a: read_count(n, "HLA RNA count") for a, n in lib.items()} for name, lib in raw.items()}
         else:
-            if any(type(v) is not int or v < 0 for v in raw.values()):
-                raise ValueError("Expected nonnegative integer allele counts")
-            libraries, trans = {}, raw
+            libraries, trans = {}, {a: read_count(n, "HLA RNA count") for a, n in raw.items()}
     saved = src.screen_result.typed_alleles if src.screen_result else ()
     conflicts: list[str] = []
     library_alleles = set()

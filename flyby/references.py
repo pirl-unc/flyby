@@ -1,4 +1,4 @@
-"""Small offline RNA reference calculations. Only cached Pirlygenes data is read."""
+"""Compact offline RNA references and their reproducible source transforms."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def _local_path(name: str) -> Path:
 
 
 @lru_cache(maxsize=1)
-def _cohorts() -> tuple[list[str], list[str], np.ndarray, np.ndarray]:
+def _cohorts_source() -> tuple[list[str], list[str], np.ndarray, np.ndarray]:
     """Keep just the marker rows, in the original TPM space, not the whole transcriptome."""
     pg = importlib.import_module("pirlygenes.load_dataset")
     parquet = importlib.import_module("pyarrow.parquet")
@@ -126,7 +126,7 @@ _HPA = {
 
 
 @lru_cache(maxsize=1)
-def _background() -> tuple[list[str], np.ndarray, np.ndarray]:
+def _background_source() -> tuple[list[str], np.ndarray, np.ndarray]:
     pg = importlib.import_module("pirlygenes.load_dataset")
     _local_path("hpa-cell-type-expression.csv")
     frame = pg.get_data("hpa-cell-type-expression").dropna(subset=["Symbol"])
@@ -145,7 +145,7 @@ def _background() -> tuple[list[str], np.ndarray, np.ndarray]:
 
 
 @lru_cache(maxsize=1)
-def _families() -> dict[str, str]:
+def _families_source() -> dict[str, str]:
     # Read the small local OncoRef registry without importing its plotting stack.
     spec = find_spec("oncoref")
     if not spec or not spec.origin:
@@ -208,3 +208,76 @@ def background_fractions(
         "residual_fraction": max(0.0, 1 - float(mass.sum())),
         "warnings": warnings,
     }
+
+
+@lru_cache(maxsize=1)
+def _bundle() -> dict[str, np.ndarray]:
+    from importlib.resources import files
+
+    with files("flyby").joinpath("data", "rna.npz").open("rb") as stream:
+        with np.load(stream, allow_pickle=False) as bundle:
+            return dict(bundle)
+
+
+@lru_cache(maxsize=1)
+def _cohorts() -> tuple[list[str], list[str], np.ndarray, np.ndarray]:
+    data = _bundle()
+    return data["genes"].tolist(), data["codes"].tolist(), data["center"], data["refs"]
+
+
+@lru_cache(maxsize=1)
+def _background() -> tuple[list[str], np.ndarray, np.ndarray]:
+    data = _bundle()
+    return data["bg_genes"].tolist(), data["templates"], data["masks"]
+
+
+@lru_cache(maxsize=1)
+def _families() -> dict[str, str]:
+    import json
+
+    return json.loads(str(_bundle()["families"]))
+
+
+def cell_line_matches(tpm: Mapping[str, float]) -> list[dict[str, Any]]:
+    """Rank broad DepMap lineages separately from tumor cohort similarities."""
+    data = _bundle()
+    genes = data["genes"]
+    values = np.array([tpm.get(g, np.nan) for g in genes])
+    observed = np.isfinite(values)
+    # Positive-only transcriptome tables often omit true zeros. Do not apply
+    # zero filling to small panels, where missing usually means unmeasured.
+    if observed.mean() < 0.5 or (observed.mean() < 0.95 and len(tpm) < 10000):
+        return []
+    if np.count_nonzero(values > 0) < 50 or np.ptp(values[observed]) <= 0:
+        return []
+    terms = np.log2(1 + np.nan_to_num(values))[:, None] * data["weights"]
+    scores = terms.sum(axis=0) + data["bias"]
+
+    def support(j: int) -> list[str]:
+        top = np.argsort(-terms[:, j], kind="stable")[:5]
+        return genes[top[terms[top, j] > 0]].tolist()
+
+    return [
+        {
+            "lineage": str(data["labels"][j]),
+            "score": round(float(scores[j]), 4),
+            "support": support(int(j)),
+        }
+        for j in np.argsort(-scores, kind="stable")[:3]
+    ]
+
+
+def rna_content(tpm: Mapping[str, float]) -> dict[str, Any]:
+    """Interpolate a marker projection between solid cell lines and HPA backgrounds."""
+    if len(tpm) < 10000 or not 850000 <= sum(tpm.values()) <= 1150000:
+        return {}
+    data = _bundle()
+    values = np.array([tpm.get(g, np.nan) for g in data["signatures"]])
+    if np.isfinite(values).mean() < 0.70 or np.ptp(values[np.isfinite(values)]) <= 0:
+        return {}
+    estimate = float(np.nan_to_num(values) @ data["content"] + data["offset"])
+    error = float(data["error"])
+    if not -error <= estimate <= 1 + error:
+        return {"warnings": ("RNA marker total outside the range of the mixture references.",)}
+    point = min(1.0, max(0.0, estimate))
+    return {"estimate": point, "purity_range": (max(0.0, point - error), min(1.0, point + error))}

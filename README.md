@@ -10,13 +10,13 @@ Install from [PyPI](https://pypi.org/project/flyby/) with `pip install flyby` or
 
 Use `flyby run` for **one specimen**. Give it the measurements you have, open `summary.md`, then check the observations in the linked tables. You can add evidence on a later run. Keep runs in separate directories so an earlier result is always available for comparison.
 
-**Start with RNA.** A gene TPM table gives you immune expression and lineage markers. With local references, the same command ranks cancer cohorts and estimates background RNA.
+**Start with RNA.** A gene TPM table gives you immune expression and lineage markers. The same command compares 144 tumor cohorts and 18 broad cell-line lineages, then estimates background RNA.
 
 ```sh
 flyby run --sample-id biopsy --expression-tpm genes.tsv -o out/rna
 ```
 
-A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an Ensembl index and Pirlygenes panels. Flyby uses local reference files when available. See [offline setup](docs/reference.md#rna-references) for workers. The default no longer invokes Trufflepig. To reproduce its separate tumor-content estimate use `--rna-mode trufflepig` with the Trufflepig extra. **RNA left after background subtraction can include unmodeled cells.** It is never used as DNA purity.
+A symbol and TPM table works with the base installation. The [RNA extra](#optional-dependencies) adds an Ensembl index and Pirlygenes panels. The wheel includes the [offline RNA references](docs/reference.md#rna-references). The default runs without Trufflepig. For well-covered solid tumors Flyby also estimates the RNA fraction under an explicit mixture assumption. This low-confidence estimate cannot constrain DNA purity. See [measurements and limitations](docs/rna-validation.md). **RNA left after background subtraction can include unmodeled cells.** It is never used as DNA purity.
 
 The summary shows the strongest lineage marker panels and the genes behind them. HLA-A, HLA-B and HLA-C have a dedicated table. Gene TPM measures total abundance. To see the fraction of assigned RNA reads for each allele, add an indexed RNA alignment and the typed pair, or a JSON file of allele counts.
 
@@ -90,7 +90,8 @@ Install only the extras you need, for example `python -m pip install -e '.[bam,p
 | Extra | Purpose |
 |---|---|
 | `bam` | Pysam for indexed BAM, CB barcodes, pileups and FASTQ |
-| `rna` | Pirlygenes markers, cohort profiles and HPA background subtraction |
+| `rna` | Expanded Pirlygenes marker panels and Ensembl gene index |
+| `completion` | Shell completion via argcomplete |
 | `trufflepig` | Optional external RNA decomposition and reference-calibrated tumor content |
 | `singlecell` | AnnData input. TSV and NumPy work in the base install. |
 | `parakeet` | Compiled CN grid, clonality and HLA lookup kernels |

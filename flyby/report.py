@@ -13,7 +13,7 @@ from .clonality import write_clonality_tsv
 from .cn import write_cn_segments_tsv
 from .common import dump_yaml
 from .evidence import mutation_table
-from .hla import write_mhc_allele_status_json
+from .hla import reconcile_rna_counts, write_mhc_allele_status_json
 from .models import TumorProfile
 from .sv import write_sv_annotations_tsv
 from .version import __version__
@@ -33,6 +33,7 @@ def purity_evidence(profile: TumorProfile) -> dict[str, Any]:
                 "interval_type": "uncalibrated_heuristic",
                 "is_calibrated_ci": False,
             }
+        mixture = method == "flyby_hpa_mixture"
         estimates.append(
             {
                 "estimate_id": f"{profile.sample_id}.flyby.{method}",
@@ -52,8 +53,19 @@ def purity_evidence(profile: TumorProfile) -> dict[str, Any]:
                     "status": "fail"
                     if any("Opposite homozygotes" in w for w in profile.warnings)
                     else "warn"
-                    if profile.warnings
-                    else "pass"
+                    if profile.warnings or mixture
+                    else "pass",
+                    **(
+                        {
+                            "flags": ["low_confidence", "synthetic_mixture_reference"],
+                            "caveats": [
+                                "Assumes solid tumor and immune/stromal RNA only. "
+                                "Library effects and other normal tissues can bias this estimate."
+                            ],
+                        }
+                        if mixture
+                        else {}
+                    ),
                 },
             }
         )
@@ -71,7 +83,7 @@ def purity_evidence(profile: TumorProfile) -> dict[str, Any]:
     rna = profile.rna_context
     if rna and rna.rna_purity_estimate is not None:
         add(
-            rna.source,
+            "flyby_hpa_mixture" if rna.source == "flyby_hpa" else rna.source,
             "rna_bulk",
             "rna_tumor_content_estimate",
             "fraction_of_rna_reference_calibrated",
@@ -106,14 +118,17 @@ def hla_expression(profile: TumorProfile) -> dict[str, dict[str, Any]]:
     expression = profile.rna_context.gene_tpm if profile.rna_context else {}
     minimum = profile.metadata.get("settings", {}).get("min_allele_reads", 20)
     calls = profile.hla_immune.alleles
-    genes = {"HLA-A", "HLA-B", "HLA-C"} | {a.gene for a in calls if a.rna_reads is not None}
+    conflicts = profile.qc.get("hla_rna_conflicts", [])
+    genes = set(conflicts) | {"HLA-A", "HLA-B", "HLA-C"} | {a.gene for a in calls if a.rna_reads is not None}
     result = {}
     for gene in sorted(genes):
         alleles = [a for a in calls if a.gene == gene]
         counts = {a.allele: a.rna_reads for a in alleles}
         total = sum(v for v in counts.values() if v is not None)
         shares = {}
-        if not alleles:
+        if gene in conflicts:
+            status = "discordant libraries"
+        elif not alleles:
             status = "untyped"
         elif any(a.inferred for a in alleles):
             status = "provisional typing"
@@ -167,6 +182,16 @@ def _rna_tables(profile: TumorProfile) -> list[str]:
                     "cell types and cannot establish tissue of origin. [Panel evidence](lineage.tsv)",
                 ]
             )
+        if linescores := info.get("cell_lines"):
+            ranked = ", ".join(f"{r['lineage']} ({r['score']:.2f})" for r in linescores)
+            lines.extend(
+                [
+                    "",
+                    f"**Cell-line resemblance** · {ranked}. "
+                    "These rankings use cultured cells. Scores are unbounded and do not establish tissue of origin. "
+                    "[Supporting genes](rna_cell_lines.tsv)",
+                ]
+            )
         refs = info.get("references", {})
         if refs.get("matches"):
             lines.extend(
@@ -197,7 +222,10 @@ def _rna_tables(profile: TumorProfile) -> list[str]:
 
 def _hla_table(profile: TumorProfile) -> list[str]:
     levels = hla_expression(profile)
-    if not any(row["tpm"] is not None or any(n is not None for n in row["counts"].values()) for row in levels.values()):
+    libraries = profile.rna_context.hla_rna_libraries if profile.rna_context else {}
+    if not libraries and not any(
+        row["tpm"] is not None or any(n is not None for n in row["counts"].values()) for row in levels.values()
+    ):
         return []
     lines = ["| Gene | Bulk TPM | Allele-specific RNA |", "|---|---:|---|"]
     for gene, row in levels.items():
@@ -209,6 +237,8 @@ def _hla_table(profile: TumorProfile) -> list[str]:
             )
         lines.append(f"| {gene} | {tpm} | {text} |")
     lines.append("")
+    if libraries:
+        lines.extend(["[RNA counts and shares by library](hla_rna_libraries.tsv)", ""])
     if any(row["shares"] for row in levels.values()):
         lines.extend(
             [
@@ -336,6 +366,12 @@ def summary_markdown(p: TumorProfile) -> str:
                 f"RNA tumor content **{r.rna_purity_estimate:.0%}**{interval} "
                 f"({r.rna_purity_confidence} confidence). This estimate depends on the assumed lineage."
             )
+            if r.source == "flyby_hpa":
+                lines.append(
+                    "Exploratory RNA mixture estimate using solid cell lines and immune/stromal references. "
+                    "The range reflects synthetic mixture errors. Normal tissue and library preparation can "
+                    "bias it. Excluded from DNA purity fitting."
+                )
         elif r.background_fractions:
             lines.append("Background subtraction only. Tumor RNA content remains unresolved.")
         elif r.lineage.get("references", {}).get("matches"):
@@ -490,8 +526,13 @@ def write_profile(p: TumorProfile, output_dir: str | Path) -> Path:
     if p.annotated_svs:
         write_sv_annotations_tsv(p.annotated_svs, root / "sv_annotations.tsv")
     write_mhc_allele_status_json(p.hla_immune, root / "mhc_allele_status.json")
+    if p.rna_context and p.rna_context.hla_rna_libraries:
+        minimum = p.metadata.get("settings", {}).get("min_allele_reads", 20)
+        _, rows, _ = reconcile_rna_counts(p.rna_context.hla_rna_libraries, minimum)
+        write_table(root / "hla_rna_libraries.tsv", rows)
     if p.rna_context and p.rna_context.lineage:
         write_table(root / "lineage.tsv", p.rna_context.lineage["evidence"])
+        write_table(root / "rna_cell_lines.tsv", p.rna_context.lineage.get("cell_lines", ()))
         write_table(root / "rna_cohorts.tsv", p.rna_context.lineage.get("references", {}).get("matches", ()))
     write_table(root / "mutations.tsv", mutation_table(p))
     if p.rna_context and p.rna_context.variant_counts:

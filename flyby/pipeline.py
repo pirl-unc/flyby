@@ -16,7 +16,7 @@ from .cn import (
 )
 from .common import MAX_NORMAL_VAF, dump_yaml, open_text, validate_build, write_document
 from .evidence import clonality_rows, estimate_purity, purity_snvs, sample_qc
-from .hla import count_allele_reads_from_bam, profile_hla
+from .hla import count_allele_reads_from_bam, profile_hla, reconcile_rna_counts
 from .hla_typing import cell_allele_counts, hla_from_alignments
 from .loci import read_gene_bed
 from .models import (
@@ -41,6 +41,7 @@ from .reads import (
 )
 from .report import write_profile
 from .rna import contextualize_rna, expression_sensitivity, load_expression_tpm, validated_tpm
+from .settings import Settings
 from .singlecell import CellData, load_cell_evidence, load_cells, profile_cells
 from .sv import annotate_svs, extract_sv_breakpoints, parse_sv_vcf
 from .variants import Variant, merge_variants, read_variants
@@ -199,7 +200,7 @@ class Inputs:
     typed_alleles: Sequence[str] = ()
     hla_dna_counts: Mapping[str, int] | None = None
     normal_hla_dna_counts: Mapping[str, int] | None = None
-    hla_rna_counts: Mapping[str, int] | None = None
+    hla_rna_counts: Mapping[str, int] | Mapping[str, Mapping[str, int]] | None = None
     allele_sequences: Mapping[str, str] | None = None
     hla_fasta: str | Path | None = None
     cells: CellData | str | Path | None = None
@@ -211,88 +212,6 @@ class Inputs:
     adapter_sequences: Sequence[str] = ()
     contaminant_fasta: str | Path | None = None
     nonhuman_contigs: Mapping[str, str] | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Settings:
-    """Analysis options shared by Python and the CLI."""
-
-    assay: str = "wgs"
-    preservation: str = "unknown"
-    cell_min_alt: int = 1
-    cell_min_vaf: float = 0.1
-    deduplicate_umis: bool = True
-    window_genes: int = 30
-    bin_size: int = 1000000
-    scan_depth: bool = True
-    fit_mutations: bool = True
-    infer_hla: bool = True
-    include_class_ii: bool = False
-    purity: float | None = None
-    max_clonality_variants: int | None = None
-    backend: str = "auto"
-    min_purity: float = 0.10
-    max_purity: float = 1.0
-    purity_grid_points: int = 91
-    min_ploidy: float = 1.2
-    max_ploidy: float = 5.2
-    ploidy_grid_points: int = 81
-    segmentation_penalty: float | None = None
-    min_segment_bins: int = 2
-    wes_window_bp: int = 1000000
-    inferred_sex: str | None = None
-    rna_purity_prior: float | None = None
-    rna_purity_weight: float = 0.08
-    min_depth: int = 15
-    min_alt: int = 2
-    num_clusters: int = 10
-    num_restarts: int = 5
-    num_grid_points: int = 100
-    max_iters: int = 200
-    density: str = "beta-binomial"
-    precision: float = 500.0
-    dirichlet_alpha: float = 0.1
-    error_rate: float = 0.001
-    seed: int = 42
-    min_sv_support: int = 2
-    flank_bp: int = 250000
-    cluster_window_bp: int = 5000000
-    min_allele_reads: int = 20
-    hla_min_reads: int = 3
-    loh_dna_fraction_threshold: float = 0.18
-    silenced_rna_fraction_threshold: float = 0.08
-    silenced_tpm_threshold: float = 1.0
-    rna_mode: str = "auto"
-    rna_min_genes: int = 200
-    cell_line_cutoff: float = 1.5
-    read_limit: int = 50000
-    germline_max_sites: int = 20000
-
-    def __post_init__(self):
-        if self.rna_mode not in {"auto", "markers", "trufflepig"}:
-            raise ValueError("Expected RNA mode auto, markers or trufflepig")
-        if self.inferred_sex not in (None, "XX", "XY", "unknown"):
-            raise ValueError("Expected XX, XY or unknown")
-        if not all(
-            0 <= v <= 1
-            for v in (self.cell_min_vaf, self.loh_dna_fraction_threshold, self.silenced_rna_fraction_threshold)
-        ):
-            raise ValueError("Fraction thresholds must be in [0, 1]")
-        if (
-            min(
-                self.min_alt,
-                self.min_depth,
-                self.min_allele_reads,
-                self.hla_min_reads,
-                self.rna_min_genes,
-                self.read_limit,
-                self.germline_max_sites,
-                self.flank_bp,
-            )
-            < 1
-            or self.min_sv_support < 0
-        ):
-            raise ValueError("Invalid read support or size threshold")
 
 
 def run(
@@ -745,14 +664,17 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         raise ValueError("Cell reference requires a cell BAM")
     rna = src.rna_context or (src.screen_result.rna_context if src.screen_result else None)
     expression = src.expression_tpm
-    if (
-        expression is None
-        and rna
-        and rna.gene_tpm
-        and src.cancer_type_hint
-        and (src.cancer_type_hint != rna.cancer_type_hint)
-    ):
-        expression = rna.gene_tpm
+    if expression is None and rna and rna.gene_tpm:
+        # Explicit precomputed contexts retain their original model. A screen is a
+        # reusable measurement, so changed analysis settings must take effect.
+        requested = (cfg.rna_mode, cfg.rna_min_genes, cfg.cell_line_cutoff)
+        previous_fit = (rna.analysis_mode, rna.analysis_min_genes, rna.analysis_cell_line_cutoff)
+        if (src.cancer_type_hint and src.cancer_type_hint != rna.cancer_type_hint) or (
+            src.rna_context is None and requested != previous_fit
+        ):
+            expression = rna.gene_tpm
+            if not src.cancer_type_hint:
+                src = replace(src, cancer_type_hint=rna.cancer_type_hint)
     if expression is not None:
         prior_rna = rna
         rna = contextualize_rna(
@@ -768,6 +690,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             rna = replace(
                 rna,
                 hla_rna_counts=prior_rna.hla_rna_counts,
+                hla_rna_libraries=prior_rna.hla_rna_libraries,
                 provisional_hla_rna_counts=prior_rna.provisional_hla_rna_counts,
                 variant_counts=prior_rna.variant_counts,
             )
@@ -799,10 +722,31 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         if src.normal_hla_dna_counts is not None
         else (src.screen_result.normal_hla_dna_counts if src.screen_result else {})
     )
-    trans = src.hla_rna_counts if src.hla_rna_counts is not None else (rna.hla_rna_counts if rna else {})
-    alleles = tuple(src.typed_alleles or sorted(set(dna) | set(normal) | set(trans)))
+    libraries = rna.hla_rna_libraries if rna else {}
+    trans: Mapping[str, int] = rna.hla_rna_counts if rna else {}
+    if src.hla_rna_counts is not None:
+        raw: Mapping[str, Any] = src.hla_rna_counts
+        if any(isinstance(v, Mapping) for v in raw.values()):
+            libraries = dict(raw)
+        else:
+            if any(type(v) is not int or v < 0 for v in raw.values()):
+                raise ValueError("Expected nonnegative integer allele counts")
+            libraries, trans = {}, raw
+    conflicts: list[str] = []
+    library_alleles = set()
+    warnings = [w for w in warnings if not w.startswith("Discordant HLA RNA libraries for ")]
+    if libraries:
+        trans, rows, conflicts = reconcile_rna_counts(libraries, cfg.min_allele_reads)
+        library_alleles = {row["allele"] for row in rows}
+        if conflicts:
+            warnings.append(
+                f"Discordant HLA RNA libraries for {', '.join(conflicts)}. "
+                "Withheld pooled imbalance and silencing calls. Check library identity and mapping bias."
+            )
+    alleles = tuple(src.typed_alleles or sorted(set(dna) | set(normal) | set(trans) | library_alleles))
     inferred = False
-    hla_paths = dict(paths)
+    supplied = {"tumor": bool(dna), "normal": bool(normal), "rna": bool(trans or libraries)}
+    hla_paths = {k: path for k, path in paths.items() if not supplied.get(k)}
     if src.cell_bam:
         hla_paths["cells"] = src.cell_bam
     panel = {}
@@ -826,7 +770,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             inferred = True
         dna = dna or counted.get("tumor", {})
         normal = normal or counted.get("normal", {})
-        trans = trans or counted.get("rna", {})
+        if not libraries:
+            trans = trans or counted.get("rna", {})
     if not alleles and not hla_paths and rna and rna.provisional_hla_rna_counts:
         # Keep counts from a blind RNA search provisional across a YAML round trip.
         trans = rna.provisional_hla_rna_counts
@@ -853,9 +798,10 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     )
     if inferred and trans and sum(trans.values()) < cfg.min_allele_reads:
         warnings.append("Few discriminating RNA reads. HLA candidates cannot resolve genotype or allele loss.")
-    if trans:
+    if trans or libraries or src.hla_rna_counts is not None:
         rna = replace(
             rna or RnaContextResult(source="rna_allele_counts"),
+            hla_rna_libraries=libraries,
             hla_rna_counts={a.allele: a.rna_reads for a in hla.alleles if not a.inferred and a.rna_reads is not None},
             provisional_hla_rna_counts={
                 a.allele: a.rna_reads for a in hla.alleles if a.inferred and a.rna_reads is not None
@@ -902,6 +848,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         }
         if mutations and not covered:
             warnings.append("No measured RNA counts at DNA calls. Check coordinates, build and assay coverage.")
+    if libraries:
+        qc["hla_rna_conflicts"] = conflicts
     qc["germline_comparison"] = concordance
     qc["snv_bias"] = bias
     if flagged := sum(bool(values["flags"]) for values in bias.values()):

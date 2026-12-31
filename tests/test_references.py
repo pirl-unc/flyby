@@ -146,15 +146,15 @@ def test_offline_cohort_parquet_loader(tmp_path, monkeypatch):
     }
     parquet.write_table(arrow.table(records), path)
     monkeypatch.setattr(references, "_local_path", lambda name: path)
-    references._cohorts.cache_clear()
+    references._cohorts_source.cache_clear()
     try:
-        symbols, codes, baseline, matrix = references._cohorts()
+        symbols, codes, baseline, matrix = references._cohorts_source()
         assert len(symbols) == n and "UNRELATED" not in symbols
         assert codes == ["DIPG", "SKCM", "SARC_EWS"] and matrix.shape == (n, 3)
         assert np.isfinite(baseline).all()
-        assert references._cohorts()[3] is matrix
+        assert references._cohorts_source()[3] is matrix
     finally:
-        references._cohorts.cache_clear()
+        references._cohorts_source.cache_clear()
 
 
 def test_external_model_only_on_explicit_request(monkeypatch):
@@ -172,3 +172,56 @@ def test_external_model_only_on_explicit_request(monkeypatch):
     assert calls == ["SKCM"]
     assert ctx.source == "trufflepig" and ctx.rna_purity_estimate == 0.65
     assert ctx.inferred_cancer_type is None
+
+
+def test_changing_mode_on_saved_screen_refits_and_preserves_evidence(monkeypatch, tmp_path):
+    expr = background(monkeypatch)
+    allele = "HLA-B*08:01"
+    path = tmp_path / "screen.yaml"
+    flyby.screen(
+        expression_tpm=expr,
+        rna_mode="markers",
+        rna_min_genes=100,
+        cancer_type_hint="SKCM",
+        hla_rna_counts={allele: 50},
+        output_yaml=path,
+    )
+    saved = flyby.load_screen_yaml(path)
+    assert not saved.rna_context.background_fractions
+    profile = flyby.run(screen_result=saved, rna_min_genes=100)
+    ctx = profile.rna_context
+    assert ctx.analysis_mode == "auto" and ctx.cancer_type_hint == "SKCM"
+    assert ctx.hla_rna_counts == {allele: 50}
+    assert ctx.background_fractions == pytest.approx({"immune": 0.3, "stromal": 0.45})
+    assert not flyby.run(screen_result=saved, rna_min_genes=101).rna_context.background_fractions
+    assert flyby.run(rna_context=saved.rna_context).rna_context.analysis_mode == "markers"
+
+
+def test_packaged_models_run_without_cached_data(monkeypatch):
+    def uncached(*args):
+        pytest.fail("opened source references")
+
+    monkeypatch.setattr(references, "_local_path", uncached)
+    data = references._bundle()
+    assert data["weights"].shape == (len(data["genes"]), len(data["labels"]))
+    assert len(data["signatures"]) == len(data["content"])
+    # The deployed linear projection must interpolate endpoints, with separate
+    # units and no feedback into the DNA model even at a clipped boundary.
+    tpm = dict.fromkeys(data["bg_genes"].tolist(), 0.0)
+    tpm.update({str(g): float(i % 12) for i, g in enumerate(data["genes"])})
+    tpm.update({str(g): float(i % 7) for i, g in enumerate(data["signatures"])})
+    tpm["UNMODELED"] = 1e6 - sum(tpm.values())
+    assert len(references.cell_line_matches(tpm)) == 3
+    assert not references.cell_line_matches(dict.fromkeys(tpm, 42.0))
+    ctx = flyby.contextualize_rna(tpm, cancer_type_hint="BRCA")
+    assert ctx.rna_purity_estimate is not None
+    assert ctx.rna_purity_confidence == "low"
+    p = flyby.run(rna_context=ctx)
+    assert p.purity.estimate is None
+    evidence = flyby.purity_evidence(p)["estimates"]
+    assert len(evidence) == 1 and evidence[0]["quantity"] == "rna_tumor_content_estimate"
+    assert evidence[0]["uncertainty"]["is_calibrated_ci"] is False
+    assert evidence[0]["qc"]["status"] == "warn" and "low_confidence" in evidence[0]["qc"]["flags"]
+    assert not references.rna_content({"TP53": 1e6})
+    assert not references.rna_content(dict.fromkeys(tpm, 0.0))
+    assert flyby.contextualize_rna(tpm, cancer_type_hint="B_ALL").rna_purity_estimate is None

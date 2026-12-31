@@ -235,39 +235,44 @@ def annotate_svs(
         raise ValueError("Expected purity in (0, 1]")
 
     segments = cn_result.segments if cn_result else ()
-    by_chrom: dict[str, list[int]] = defaultdict(list)
+    # Cluster either breakend. An event contributes only one vote to a
+    # local group even when both ends lie within the same window.
+    by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for idx, ev in enumerate(events):
-        if (ev.normal_vaf or 0) < MAX_NORMAL_VAF:
-            by_chrom[canonical_chrom(ev.chrom1)].append(idx)
+        if (ev.normal_vaf or 0) >= MAX_NORMAL_VAF:
+            continue
+        by_chrom[canonical_chrom(ev.chrom1)].append((ev.pos1, idx))
+        if not ev.is_unmated:
+            by_chrom[canonical_chrom(ev.chrom2)].append((ev.pos2, idx))
 
     cluster_labels: dict[int, tuple[str, str]] = {}
-    for chrom, indices in by_chrom.items():
-        groups: list[list[int]] = []
-        for i in sorted(indices, key=lambda i: events[i].pos1):
-            if not groups or events[i].pos1 - events[groups[-1][0]].pos1 > cluster_window_bp:
+    strength: dict[int, tuple[bool, int]] = {}
+    for chrom, ends in sorted(by_chrom.items()):
+        groups: list[list[tuple[int, int]]] = []
+        for pos, idx in sorted(ends):
+            if not groups or pos - groups[-1][0][0] > cluster_window_bp:
                 groups.append([])
-            groups[-1].append(i)
+            groups[-1].append((pos, idx))
         for number, group in enumerate(groups, 1):
-            if len(group) < 4:
+            members = {i for _, i in group}
+            if len(members) < 4:
                 continue
-            members = [events[i] for i in group]
-            ends = [
-                pos
-                for e in members
-                for c, pos in ((e.chrom1, e.pos1), (e.chrom2, e.pos2))
-                if canonical_chrom(c) == chrom
-            ]
-            lo, hi = min(ends), max(ends)
+            lo, hi = group[0][0], group[-1][0]
             states = {
                 seg.cn_total
                 for seg in segments
                 if canonical_chrom(seg.chrom) == chrom and seg.start < hi and seg.end >= lo
             }
-            # Clustered simple deletions alone do not suggest shattering.
-            mixed = len({e.svtype for e in members}) > 1 or any(e.svtype == "INV" for e in members)
-            label = "chromothripsis_candidate" if mixed and len(states) > 1 else "clustered_breakpoints"
-            for i in group:
-                cluster_labels[i] = (f"CL_{chrom}_{number}", label)
+            # Inversions or opposing DEL/DUP orientations plus a local
+            # copy-number change are required for this exploratory flag.
+            kinds = {events[i].svtype for i in members}
+            complex_cn = ("INV" in kinds or {"DEL", "DUP"} <= kinds) and len(states) > 1
+            label = "chromothripsis_candidate" if complex_cn else "clustered_breakpoints"
+            rank = (complex_cn, len(members))
+            for i in members:
+                if i not in strength or rank > strength[i]:
+                    strength[i] = rank
+                    cluster_labels[i] = (f"CL_{chrom}_{number}", label)
 
     if purity is None:
         purity = cn_result.purity if cn_result and cn_result.purity_identifiable else None

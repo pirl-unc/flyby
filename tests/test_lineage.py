@@ -113,3 +113,32 @@ def test_rna_json_includes_lineage_and_hla_b(tmp_path):
     assert data["lineage"]["leading_panel"] == "MELANOCYTIC"
     assert data["hla_expression"]["HLA-B"]["shares"][B2] == 0.75
     assert data["hla_expression"]["HLA-A"]["tpm"] is None
+
+
+def test_library_reversals_withhold_only_discordant_gene(tmp_path):
+    c1, c2 = "HLA-C*03:04", "HLA-C*07:06"
+    counts = {"short": {c1: 15, c2: 85, B1: 10, B2: 90}, "long": {c1: 73, c2: 27, B1: 30, B2: 70}}
+    src = tmp_path / "counts.json"
+    src.write_text(json.dumps(counts))
+    saved = tmp_path / "screen.yaml"
+    assert main(["screen", "--hla-rna-counts", str(src), "-o", str(saved)]) == 0
+    profile = flyby.run(screen_result=flyby.load_screen_yaml(saved), output_dir=tmp_path / "out")
+    levels = flyby.hla_expression(profile)
+    assert levels["HLA-C"]["status"] == "discordant libraries"
+    assert not levels["HLA-C"]["shares"]
+    assert levels["HLA-B"]["shares"] == {B1: 0.2, B2: 0.8}
+    assert profile.qc["hla_rna_conflicts"] == ["HLA-C"]
+    assert all(
+        a.rna_fraction is None and a.status == "unassessed" for a in profile.hla_immune.alleles if a.gene == "HLA-C"
+    )
+    assert "discordant libraries" in summary_markdown(profile)
+    assert "short\tHLA-C*03:04\t15\t0.15" in (tmp_path / "out" / "hla_rna_libraries.tsv").read_text()
+    with pytest.raises(ValueError, match="integer"):
+        flyby.run(hla_rna_counts={"short": {c1: -1}})
+    with pytest.raises(ValueError, match="libraries"):
+        flyby.run(hla_rna_counts={"short": {c1: 1}, c2: 20})
+
+
+def test_partial_libraries_do_not_create_a_pair():
+    profile = flyby.run(hla_rna_counts={"x": {B1: 40}, "y": {B2: 90}})
+    assert flyby.hla_expression(profile)["HLA-B"]["status"] == "missing counts"

@@ -6,8 +6,9 @@ from typing import IO, Any
 
 import yaml
 
+from .settings import BUILDS as BUILDS
+
 MAX_NORMAL_VAF = 0.10
-BUILDS = ("GRCh37", "GRCh38")
 
 
 def validate_build(build: str) -> str:

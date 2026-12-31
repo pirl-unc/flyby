@@ -2,6 +2,8 @@
 
 Start with [input formats](io.md). All flags follow the command name. Files are read from the local filesystem. Text inputs support plain, gzip or BGZF files (.gz, .bgz, .bgzf). For alignments install `flyby[bam]`. Add `--reference-filename genome.fa` for CRAM and GC estimates from an indexed FASTA. Use `--genome-build GRCh37` or the default GRCh38. There is no build conversion.
 
+Run `flyby` for a command index. For Bash completion, install `flyby[completion]` and run `eval "$(register-python-argcomplete flyby)"` in the shell.
+
 ## Commands
 
 | Command | Evidence | Output via `-o` or `--output` |
@@ -24,7 +26,7 @@ flyby run --screen-yaml screen.yaml --somatic-vcf examples/somatic.vcf -o result
 flyby clone --somatic-vcf examples/somatic.vcf --purity 0.65 -o fit.tsv --quiet
 ```
 
-Screens retain preliminary CN, patient, sample, build, measured allele counts, RNA context and warnings. RNA variant counts can be reused at matching DNA sites. Rerun with the RNA BAM to cover new sites. A changed cancer-type hint recomputes the expression model from saved TPM. To switch a marker screen to reference decomposition without a new hint, supply the TPM table again. Supply original depth bins to refit CN. Repeat assay and preservation settings at integration. Provisional RNA matches are stored separately and remain unassessed after integration. Use the full run to retain read QC and all somatic records.
+Screens retain preliminary CN, patient, sample, build, measured allele counts, RNA context and warnings. RNA variant counts can be reused at matching DNA sites. Rerun with the RNA BAM to cover new sites. Changing the cancer-type hint, RNA mode, minimum genes or cell-line cutoff refits RNA using saved TPM. A marker screen followed by a default run therefore gets automatic decomposition. Pass `--rna-mode markers` again to keep marker scoring only. An explicit Python `rna_context` retains its fit unless you change the hint or provide expression. Supply original depth bins to refit CN. Repeat assay and preservation settings at integration. Provisional RNA matches are stored separately and remain unassessed after integration. Use the full run to retain read QC and all somatic records.
 
 ## Evidence and options
 
@@ -39,15 +41,27 @@ Screens retain preliminary CN, patient, sample, build, measured allele counts, R
 
 ## RNA references
 
-Install `flyby[rna]`. The default RNA analysis reads the Pirlygenes data bundle from local storage. To prepare a worker, populate the cache once in a networked environment using the same Pirlygenes release and user cache path used for analysis.
+The installed wheel includes compact references for tumor cohort ranking, cell-line comparison, immune and stromal subtraction and an exploratory RNA mixture estimate. No cache preparation is needed. Use gene symbols on a minimal worker. The RNA extra adds Ensembl mapping and broader marker panels. HLA reference sequences are separate. Pass `--hla-fasta` for offline alignment analysis.
 
-```sh
-python -c 'from pirlygenes import data_bundle; print(data_bundle.ensure_local())'
+`auto` uses only local data. The independent `rna_purity_estimate` requires broad TPM coverage, an assumed solid tumor lineage and both background components. It stays low confidence and never becomes an automatic DNA prior. Missing estimates stay null. To reproduce the older model, install `flyby[trufflepig]` and request `--rna-mode trufflepig` explicitly. See [reference inputs, validation and limitations](rna-validation.md).
+
+## Comparing RNA libraries
+
+Supply one JSON file to `--hla-rna-counts` or use the same mapping in Python. Use only libraries from the same specimen with the same typed panel.
+
+```python
+import flyby
+
+profile = flyby.run(
+    hla_rna_counts={
+        "short": {"C*03:04": 14603, "C*07:06": 39494},
+        "long": {"C*03:04": 4137, "C*07:06": 1514},
+    },
+)
+print(profile.qc["hla_rna_conflicts"])  # ['HLA-C']
 ```
 
-The cohort matrix and HPA template file work independently. A missing file gives a warning and the remaining analyses continue. Flyby never starts a reference rebuild or a cohort download during the default RNA analysis. A new Python process picks up a changed reference bundle.
-
-For an existing integration that consumes Trufflepig's `rna_purity_estimate`, install `flyby[trufflepig]` and set `rna_mode="trufflepig"`. This requests the previous model explicitly. Pass a known cancer type to avoid a search in that model. The standard mode returns `background_fractions` and `residual_fraction` with no calibrated RNA estimate. It can rank cohorts without a type hint.
+A complete pair in a library needs at least 20 assigned reads by default for a share. Flyby flags opposite directions when each library favors one allele by at least 60 to 40 and the squared count difference exceeds 3.8416 times total depth. This score-test rule screens for disagreement. It cannot identify the cause. For conflicting genes Flyby withholds the pooled ratio and RNA silencing call, retaining DNA evidence. Other complete pairs pool by read count. Missing counts in different libraries cannot be combined into a pair.
 
 ## Python
 

@@ -181,3 +181,18 @@ def test_pars_do_not_span_the_entire_chromosome():
     segs = [s for s in profile_cn(bins, backend="numpy").segments if s.chrom == "chrX"]
     assert [s.is_par for s in segs] == [True, False, True]
     assert segs[0].end <= segs[1].start and segs[1].end <= segs[2].start
+
+
+def test_xx_grch37_with_gc_variation_breakpoints_and_y_noise():
+    from dataclasses import replace
+
+    bins = []
+    for i, b in enumerate(make_synthetic_male_genome()):
+        if b.chrom == "chrY":
+            b = replace(b, normal_depth=1.0 if b.start == 5000000 else 0.0, tumor_depth=0.0)
+        if b.chrom == "chrX":
+            b = replace(b, tumor_depth=40.0, normal_depth=40.0, minor_baf=0.035)
+        bins.append(replace(b, gc_fraction=0.35 + (i % 3) * 0.05))
+    result = profile_cn(bins, genome_build="GRCh37", sv_breakpoints={"chr1": [5000000, 25000000]}, backend="numpy")
+    assert result.inferred_sex == "XX"
+    assert any(s.chrom == "chrX" and not s.is_par and s.minor_baf is not None and s.loh for s in result.segments)

@@ -346,3 +346,55 @@ def test_overlap_removal_must_follow_primary_and_mapq_filters(tmp_path):
     pysam.index(str(path))
     # Ten split pairs, ten low-MAPQ mates and ten ordinary overlapping pairs.
     assert pileup_counts(path, [Variant("1", 25, "A", "T")])["bulk"]["chr1:25:A:T"] == (30, 30)
+
+
+def test_cell_hla_batches_keep_their_own_barcodes(tmp_path):
+    from flyby.hla_typing import cell_allele_counts
+
+    path = bam(
+        tmp_path / "batches.bam",
+        [A] * 4096 + [B] * 2,
+        chrom="chr6",
+        start=29_942_010,
+        barcodes=["first"] * 4096 + ["last"] * 2,
+    )
+    counts = cell_allele_counts(path, PANEL, {"first", "last"}, genome_build="GRCh38", backend="numpy")
+    assert counts == {"first": {"HLA-A*01:01": 4096, "HLA-A*02:01": 0}, "last": {"HLA-A*01:01": 0, "HLA-A*02:01": 2}}
+
+
+def test_precounted_alleles_skip_only_covered_alignments(tmp_path, monkeypatch):
+    from flyby import pipeline
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("redundant HLA pass")
+
+    monkeypatch.setattr(pipeline, "hla_from_alignments", unexpected)
+    path = bam(tmp_path / "tumor.bam", [A], start=29_942_010, chrom="chr6")
+    p = run(tumor_bam=path, scan_depth=False, hla_dna_counts={"A*01:01": 8, "A*02:01": 25})
+    assert [a.dna_reads for a in p.hla_immune.alleles] == [8, 25]
+
+
+def test_ipd_headers_and_samtools_with_unprefixed_and_alt_contigs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from flyby import hla, load_hla_panel
+
+    panel = tmp_path / "ipd.fa"
+    panel.write_text(f">HLA:HLA00001 A*01:01:01:01 {len(A)} bp\n{A}\n")
+    assert load_hla_panel(panel, ["A*01:01"]) == {"HLA-A*01:01": A}
+    regions = []
+
+    def unavailable(*args):
+        raise ImportError
+
+    def samtools(args, **kwargs):
+        assert args[:2] == ["samtools", "view"] and "-T" in args
+        if "-H" in args:
+            return SimpleNamespace(stdout="@SQ\tSN:6\tLN:35000000\n@SQ\tSN:chr6_GL000250v2_alt\tLN:50000\n")
+        regions.append(args[-1])
+        return SimpleNamespace(stdout="r\t0\t6\t100\t30\t60M\t*\t0\t0\t" + A + "\t*\n")
+
+    monkeypatch.setattr(hla, "alignment", unavailable)
+    monkeypatch.setattr(hla.subprocess, "run", samtools)
+    assert list(hla.iter_bam_region_sequences("x.cram", "chr6:100-120", reference_filename="ref.fa")) == [A, A]
+    assert regions == ["6:100-120", "chr6_GL000250v2_alt"]

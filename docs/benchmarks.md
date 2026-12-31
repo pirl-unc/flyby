@@ -42,3 +42,7 @@ On the COLO829 r26 gene table (20,464 genes), Flyby compared 142 of 144 Pirlygen
 On one Mac, reading the table, ranking profiles and estimating background took 2.0–5.8 seconds on first use in three processes and a median 0.23 seconds across six subsequent calls in one process. These measurements exclude interpreter startup and package import. The optional Trufflepig model was not loaded. Two local joint reruns with saved CN segments took 19 and 26 seconds including report writes. They reproduced the saved CN, SV, clonality, HLA, immune gene and MHC status files byte for byte. Neither run measures fresh depth processing or demonstrates an end-to-end speedup.
 
 With the local reference bundle available, run `python benchmarks/rna_references.py` to reproduce a synthetic retrieval test. It retains each marker with probability 0.75 and mixes cohort, immune and stromal expression with weights 0.75, 0.15 and 0.10. The input profile appeared first for 127 of 144 cohorts and among the first five for 141 of 144. These samples reuse the reference data. The exercise checks ranking under perturbation and gives no estimate of accuracy on independent tumors.
+
+## Checks in 0.2.5
+
+See the [audit and regression index](audit.md) and [RNA validation](rna-validation.md). On the local macOS worker, three warm no-hint calls to `contextualize_rna` on the 20,464-gene COLO829 r26 mapping averaged 0.062 seconds. The first in-process run with supplied HLA counts and report writing took 5.52 seconds. Both timings exclude input TPM parsing and alignment scans.

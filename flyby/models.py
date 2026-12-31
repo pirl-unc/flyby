@@ -446,6 +446,10 @@ class RnaContextResult:
     # One (depth, ALT) pair per observed site. Absent sites have no read evidence.
     variant_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
     lineage: dict[str, Any] = field(default_factory=dict)
+    hla_rna_libraries: dict[str, dict[str, int]] = field(default_factory=dict)
+    analysis_mode: str | None = None
+    analysis_min_genes: int | None = None
+    analysis_cell_line_cutoff: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

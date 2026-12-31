@@ -19,7 +19,7 @@ from typing import Any
 from .common import open_text, validate_build
 from .hla import count_allele_reads_from_bam, curated_immune_escape_genes
 from .models import ImmuneGeneDisruption, Purity, RnaContextResult
-from .references import background_fractions, compare_cohorts
+from .references import _families, background_fractions, cell_line_matches, compare_cohorts, rna_content
 
 # Compact built-in fallback marker panels used only when pirlygenes is not installed.
 FALLBACK_LINEAGE_PANELS: dict[str, tuple[str, ...]] = {
@@ -188,9 +188,9 @@ def marker_panels() -> dict[str, list[str]]:
     """Get the same markers for bulk RNA and cluster comparisons."""
     try:
         pg = importlib.import_module("pirlygenes.load_dataset")
-    except ImportError:
+        frame = pg.get_data("tme-markers")
+    except (ImportError, OSError, KeyError):
         return {"immune": list(FALLBACK_IMMUNE_MARKERS), "fibroblast": list(FALLBACK_STROMAL_MARKERS)}
-    frame = pg.get_data("tme-markers")
     return {str(cell): sorted(set(rows["Symbol"].str.upper())) for cell, rows in frame.groupby("Cell_Type")}
 
 
@@ -320,11 +320,12 @@ def estimate_lineage(expression_tpm: Mapping[str, float] | str | Path) -> dict[s
 
 def _rank_lineage(tpm: Mapping[str, float]) -> dict[str, Any]:
     lineage = _lineage(tpm)
-    if lineage["source"] == "pirlygenes":
-        try:
-            lineage["references"] = compare_cohorts(tpm)
-        except (ImportError, OSError, ValueError, KeyError) as exc:
-            lineage["references"] = {"status": "unavailable", "reason": str(exc), "matches": []}
+    try:
+        lineage["references"] = compare_cohorts(tpm)
+        if lines := cell_line_matches(tpm):
+            lineage["cell_lines"] = lines
+    except (ImportError, KeyError, OSError, ValueError) as exc:
+        lineage["references"] = {"status": "unavailable", "reason": str(exc), "matches": []}
     return lineage
 
 
@@ -340,6 +341,10 @@ def decompose_rna(tpm: Mapping[str, float], cancer_type: str | None, min_genes: 
     compartments = {e["panel"] for e in broad if broad[0]["score"] - e["score"] < 1}
     try:
         details = background_fractions(tpm, hint, compartments, min_genes)
+        # The model assumes a solid tumor and immune/stromal backgrounds. A
+        # marker score or an unassigned RNA fraction cannot establish that.
+        if hint and hint.upper() in _families() and len(details["background_fractions"]) == 2 and refs.get("matches"):
+            details.update(rna_content(tpm))
     except (ValueError, KeyError, OSError) as exc:
         details = {"warnings": (f"Background RNA unresolved ({exc}).",)}
     if refs.get("status") == "unavailable":
@@ -443,7 +448,7 @@ def contextualize_rna(
         is_cell_line = bool(immune_score < cell_line_cutoff and stromal_score < cell_line_cutoff)
 
     purity_conf = "low"
-    if purity_est is not None and not details.get("warnings"):
+    if source == "trufflepig" and purity_est is not None and not details.get("warnings"):
         bounds = details.get("purity_range")
         if not bounds:
             purity_conf = "medium"
@@ -471,6 +476,9 @@ def contextualize_rna(
     return RnaContextResult(
         inferred_cancer_type=inferred_ct,
         lineage=lineage,
+        analysis_mode=rna_mode,
+        analysis_min_genes=min_genes,
+        analysis_cell_line_cutoff=cell_line_cutoff,
         rna_purity_estimate=purity_est,
         rna_purity_confidence=purity_conf,
         is_cell_line_like=is_cell_line,

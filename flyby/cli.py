@@ -3,23 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import yaml
-
-from .clonality import write_clonality_tsv
-from .cn import write_cn_segments_tsv
-from .common import BUILDS, dump_yaml, open_text, write_document
-from .models import TumorProfile
-from .pipeline import Settings, as_screen, load_screen_yaml, run
-from .report import hla_expression
-from .sv import write_sv_annotations_tsv
+from .settings import BUILDS, Settings
 from .version import __version__
+
+if TYPE_CHECKING:
+    from .models import TumorProfile
 
 
 def parse_alleles_arg(raw: str | None) -> list[str]:
@@ -42,6 +39,33 @@ COMMANDS = {
 }
 
 
+_INPUT_HELP = {
+    "tumor-bam": "Indexed tumor BAM or CRAM.",
+    "normal-bam": "Indexed matched normal BAM or CRAM.",
+    "germline-vcf": "Germline sites for allele balance and identity checks.",
+    "targets": "BED intervals for targeted sequencing.",
+    "somatic-vcf": "Somatic SNV and indel calls.",
+    "coding-vcf": "Coding variants to merge with somatic calls.",
+    "sv-vcf": "Structural variant calls.",
+    "tumor-sample": "Tumor genotype column in DNA VCF files.",
+    "normal-sample": "Matched normal genotype column in DNA VCF files.",
+    "rna-bam": "Indexed RNA BAM or CRAM.",
+    "rna-vcf": "RNA variant counts as VCF.",
+    "rna-sample": "Sample column in RNA VCF.",
+    "background-tpm": "Background gene TPM table.",
+    "hla-fasta": "MHC reference FASTA.",
+    "cells": "Cell count matrix as H5AD or TSV.",
+    "cell-evidence": "Per-cell allele and mutation evidence TSV.",
+    "cell-bam": "Indexed alignment with cell barcodes.",
+    "cell-reference": "FASTA for single-cell variant discovery.",
+    "cell-targets": "BED restricting single-cell variant discovery.",
+    "tumor-cluster": "Reviewed tumor cluster label.",
+    "reference-cluster": "Nonmalignant cluster used for comparison.",
+    "cell-layer": "H5AD layer for counts (default X).",
+    "cluster-col": "Cell metadata column for clusters.",
+}
+
+
 def _arguments(p: argparse.ArgumentParser, command: str) -> None:
     p.add_argument("--quiet", action="store_true", help="Suppress stdout.")
     aliases = {
@@ -58,11 +82,19 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         required=command == "run",
         help="Results directory." if command in ("run", "cells") else "Output file.",
     )
-    p.add_argument("--patient-id")
-    p.add_argument("--sample-id")
-    p.add_argument("--genome-build", choices=BUILDS)
-    p.add_argument("--assay", choices=("wgs", "wes", "panel"))
-    p.add_argument("--preservation", choices=("unknown", "fresh", "frozen", "ffpe"))
+    p.add_argument("--patient-id", help="Patient identifier grouping specimens (default SAMPLE).")
+    p.add_argument("--sample-id", help="Specimen identifier (default tumor or inherited from a screen).")
+    p.add_argument(
+        "--genome-build", choices=BUILDS, help="Build shared by all inputs (default GRCh38 or the screen build)."
+    )
+    p.add_argument(
+        "--assay", choices=("wgs", "wes", "panel"), help="DNA assay for coverage and purity assumptions (default wgs)."
+    )
+    p.add_argument(
+        "--preservation",
+        choices=("unknown", "fresh", "frozen", "ffpe"),
+        help="Sample preparation for QC and noise modeling (default unknown).",
+    )
     p.add_argument("--backend", help="auto, numpy or parakeet:<target>")
     p.add_argument("--reference-filename", "--reference", help="Indexed reference FASTA for CRAM and GC.")
     p.add_argument("--gene-bed", help="BED4 spans to add or override gene coordinates.")
@@ -83,7 +115,7 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         "tumor-sample",
         "normal-sample",
     ):
-        dna.add_argument("--" + name)
+        dna.add_argument("--" + name, help=_INPUT_HELP[name])
     rna = p.add_argument_group("RNA and MHC")
     rna.add_argument("--expression-tpm", "--expression-tsv", help="Gene-level TPM or Kallisto gene abundance table.")
     rna.add_argument(
@@ -91,14 +123,19 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
         choices=("auto", "markers", "trufflepig"),
         help="Auto uses local RNA references. Markers skips decomposition. Trufflepig requests the external model.",
     )
-    rna.add_argument("--cancer-type-hint", "--cancer-type")
+    rna.add_argument("--cancer-type-hint", "--cancer-type", help="Known tumor type code for the background model.")
     rna.add_argument("--typed-alleles", "--alleles", type=parse_alleles_arg, help="Comma-separated typed alleles.")
     for name in ("rna-bam", "rna-vcf", "rna-sample", "background-tpm", "hla-fasta"):
-        rna.add_argument("--" + name)
+        rna.add_argument("--" + name, help=_INPUT_HELP[name])
     for name in ("hla-dna-counts", "normal-hla-dna-counts", "hla-rna-counts"):
-        rna.add_argument("--" + name, help="JSON file mapping typed alleles to counts.")
+        help_text = "JSON file mapping typed alleles to counts."
+        if name == "hla-rna-counts":
+            help_text += " For multiple libraries, nest each mapping under its library name."
+        rna.add_argument("--" + name, help=help_text)
     rna.add_argument("--include-class-ii", action="store_true", help="Include classical HLA-II in candidate searches.")
-    rna.add_argument("--infer-hla", action=argparse.BooleanOptionalAction)
+    rna.add_argument(
+        "--infer-hla", action=argparse.BooleanOptionalAction, help="Search for provisional alleles if untyped."
+    )
     if command in ("run", "cells", "qc"):
         cells = p.add_argument_group("Single-cell evidence")
         for name in (
@@ -112,12 +149,27 @@ def _arguments(p: argparse.ArgumentParser, command: str) -> None:
             "cell-layer",
             "cluster-col",
         ):
-            cells.add_argument("--" + name)
-        cells.add_argument("--deduplicate-umis", action=argparse.BooleanOptionalAction)
+            cells.add_argument("--" + name, help=_INPUT_HELP[name])
+        cells.add_argument(
+            "--deduplicate-umis",
+            action=argparse.BooleanOptionalAction,
+            help="Count one observation per cell, UMI and site.",
+        )
         p.add_argument("--reads", help="FASTQ, FASTA or alignments for quality checks.")
-        p.add_argument("--contaminant-fasta")
-        p.add_argument("--adapter-sequence", dest="adapter_sequences", action="append")
-        p.add_argument("--nonhuman-contig", dest="nonhuman_contigs", action="append", metavar="CONTIG=NAME")
+        p.add_argument("--contaminant-fasta", help="FASTA sequences to screen for nonhuman markers.")
+        p.add_argument(
+            "--adapter-sequence",
+            dest="adapter_sequences",
+            action="append",
+            help="Additional adapter to check, repeatable.",
+        )
+        p.add_argument(
+            "--nonhuman-contig",
+            dest="nonhuman_contigs",
+            action="append",
+            metavar="CONTIG=NAME",
+            help="Label a nonhuman reference contig, repeatable.",
+        )
     parameters = p.add_argument_group("Analysis settings")
     for field in fields(Settings):
         if field.name in {
@@ -152,10 +204,20 @@ def build_parser() -> argparse.ArgumentParser:
             description=help_text,
         )
         _arguments(p, name)
+        if hasattr(p, "color"):
+            setattr(p, "color", False)
+    if hasattr(parser, "color"):
+        setattr(parser, "color", False)
     return parser
 
 
 def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
+    from .clonality import write_clonality_tsv
+    from .cn import write_cn_segments_tsv
+    from .pipeline import as_screen
+    from .report import hla_expression
+    from .sv import write_sv_annotations_tsv
+
     if cmd == "screen":
         return as_screen(p).to_dict()
     if cmd == "rna":
@@ -224,7 +286,23 @@ def _result(p: TumorProfile, cmd: str, out: str | None) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Handle input errors consistently across commands."""
     parser = build_parser()
-    options = vars(parser.parse_args(argv))
+    if "_ARGCOMPLETE" in os.environ:
+        try:
+            completion = importlib.import_module("argcomplete")
+        except ImportError:
+            return 0
+        completion.autocomplete(parser, default_completer=completion.completers.SuppressCompleter())
+        return 0
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        parser.print_help()
+        return 0
+    options = vars(parser.parse_args(args))
+    import yaml
+
+    from .common import dump_yaml, open_text, write_document
+    from .pipeline import load_screen_yaml, run
+
     cmd = options.pop("command")
     out = options.pop("output", None)
     quiet = options.pop("quiet", False)
@@ -241,7 +319,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if key in options:
                 with open_text(options[key]) as f:
                     counts = json.load(f)
-                if not isinstance(counts, dict) or any(type(v) is not int or v < 0 for v in counts.values()):
+                if not isinstance(counts, dict) or (
+                    key != "hla_rna_counts" and any(type(v) is not int or v < 0 for v in counts.values())
+                ):
                     raise ValueError("Expected nonnegative integer allele counts")
                 options[key] = counts
         if cmd in {"run", "integrate", "cells"}:

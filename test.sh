@@ -1,3 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-python -m pytest -q tests/
+cd "$(dirname "$0")"
+if (( $# == 0 )); then
+    set -- tests/
+fi
+exec "${PYTHON:-python}" -m pytest -q "$@"

@@ -338,7 +338,7 @@ def curated_immune_escape_genes() -> dict[str, str]:
         for pg_cat, label in category_order:
             for sym in sorted(frame.loc[frame["Category"] == pg_cat, "Symbol"]):
                 mapping.setdefault(str(sym).upper(), label)
-    except ImportError:
+    except (ImportError, OSError, KeyError):
         fallback = {
             "HLA-A": "mhc1_apm",
             "HLA-B": "mhc1_apm",
@@ -372,6 +372,56 @@ def curated_immune_escape_genes() -> dict[str, str]:
     for gene in ("PTEN", "STK11", "KEAP1", "CD58", "CDKN2A"):
         mapping.setdefault(gene, "immune_exclusion_driver")
     return mapping
+
+
+def reconcile_rna_counts(
+    libraries: Mapping[str, Mapping[str, int]], minimum: int
+) -> tuple[dict[str, int], list[dict[str, Any]], list[str]]:
+    """Pool only complete pairs without convincing reversals of the favored allele."""
+    by_gene: dict[str, set[str]] = {}
+    normalized: dict[str, dict[str, int]] = {}
+    for name, counts in libraries.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(counts, Mapping) or not counts:
+            raise ValueError("Expected named libraries of allele counts")
+        normalized[name] = values = {}
+        for raw, count in counts.items():
+            if type(count) is not int or count < 0:
+                raise ValueError("Expected nonnegative integer allele counts")
+            allele, gene = normalize_allele(raw)
+            by_gene.setdefault(gene, set()).add(allele)
+            values[allele] = values.get(allele, 0) + count
+    pooled: dict[str, int] = {}
+    rows, conflicts = [], []
+    for gene, members in sorted(by_gene.items()):
+        pair = sorted(members)
+        totals = dict.fromkeys(pair, 0)
+        directions = set()
+        for name, values in normalized.items():
+            observed = [a for a in pair if a in values]
+            complete = len(observed) == len(pair) == 2
+            depth = sum(values[a] for a in observed)
+            if complete and depth >= minimum:
+                # Score test of equal shares. Require a practical 60:40 difference too.
+                delta = values[pair[0]] - values[pair[1]]
+                if abs(delta) >= 0.2 * depth and delta**2 > 1.96**2 * depth:
+                    directions.add(delta > 0)
+            for a in observed:
+                if complete or len(pair) == 1:
+                    totals[a] += values[a]
+                rows.append(
+                    dict(
+                        gene=gene,
+                        library=name,
+                        allele=a,
+                        reads=values[a],
+                        share=values[a] / depth if complete and depth >= minimum else None,
+                    )
+                )
+        if len(directions) > 1:
+            conflicts.append(gene)
+        elif len(pair) == 1 or (len(pair) == 2 and any(members <= v.keys() for v in normalized.values())):
+            pooled.update(totals)
+    return pooled, rows, conflicts
 
 
 def profile_hla(

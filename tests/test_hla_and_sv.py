@@ -188,3 +188,12 @@ def test_complex_chromothripsis_clustering():
     annotated = annotate_svs(events, cn)
     assert all(a.event_class == "chromothripsis_candidate" for a in annotated)
     assert len({a.cluster_id for a in annotated}) == 1
+
+
+def test_breakend_groups_use_both_ends_and_require_distinct_events():
+    events = [SvEvent(str(i), f"chr{i + 1}", 10, "chr8", i * 100 + 100, "BND") for i in range(4)]
+    annotations = annotate_svs(events)
+    assert all(a.event_class == "clustered_breakpoints" for a in annotations)
+    assert len({a.cluster_id for a in annotations}) == 1
+    pairs = [SvEvent(str(i), "chr8", i * 100 + 1, "chr8", i * 100 + 10, "DEL") for i in range(2)]
+    assert all(a.cluster_id is None for a in annotate_svs(pairs))

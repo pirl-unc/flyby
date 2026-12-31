@@ -208,6 +208,39 @@ def _reference_words(panel: tuple[tuple[str, str], ...], k: int) -> tuple[np.nda
     return words, indices
 
 
+def _observations(sequences: Iterable[str], relevant: set[int], k: int) -> tuple[Counter[int], list[str]]:
+    """Count each word once per read. Group identical reads in bounded, sample-local batches."""
+    observed: Counter[int] = Counter()
+    spans: list[str] = []
+    repeats: Counter[str] = Counter()
+
+    def flush() -> None:
+        for seq, copies in repeats.items():
+            for word in relevant.intersection(encode_kmers_2bit(seq, k)):
+                observed[word] += copies
+        repeats.clear()
+
+    bases = 0
+    for seq in sequences:
+        # Preserve the original order of reads used for the phasing tie-break.
+        if len(spans) < 4096:
+            overlap = relevant.intersection(encode_kmers_2bit(seq, k))
+            if len(overlap) >= 3 and len(seq) >= 75:
+                for start in range(0, len(seq) - 74, 75):
+                    spans.append(seq[start : start + 75].upper())
+                    if len(spans) == 4096:
+                        break
+            observed.update(overlap)
+        else:
+            repeats[seq] += 1
+            bases += len(seq)
+            if bases >= 2_000_000 or len(repeats) >= 8192:
+                flush()
+                bases = 0
+    flush()
+    return observed, spans
+
+
 def infer_hla_candidates(
     sequences: Iterable[str], references: Mapping[str, str], *, min_reads: int = 3, k: int = 21
 ) -> dict[str, str]:
@@ -230,15 +263,7 @@ def infer_hla_candidates(
         keys = set(indexes[gene][0].tolist())
         shared.update(keys & relevant)
         relevant.update(keys)
-    observed: Counter[int] = Counter()
-    spans: list[str] = []
-    for seq in sequences:
-        overlap = relevant.intersection(encode_kmers_2bit(seq, k))
-        if len(overlap) >= 3 and len(seq) >= 75 and len(spans) < 4096:
-            for start in range(0, len(seq) - 74, 75):
-                if len(spans) < 4096:
-                    spans.append(seq[start : start + 75].upper())
-        observed.update(overlap)
+    observed, spans = _observations(sequences, relevant, k)
     chosen = {}
     for gene, alleles in grouped.items():
         # A Python integer serves as a compact set of observed words. Pair unions

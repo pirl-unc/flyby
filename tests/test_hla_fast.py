@@ -84,3 +84,30 @@ def test_fasta_cache_isolated_by_file_version_and_selection(tmp_path):
     assert load_hla_panel(path, ["B*08:01"]) == {"HLA-B*08:01": "ACGT"}
     path.write_text(">HLA:003 B*08:01\nTGTCA\n")
     assert load_hla_panel(path) == {"HLA-B*08:01": "TGTCA"}
+
+
+def test_explicit_mps_hardware_parity(monkeypatch):
+    """Opt in on a real Metal host. JIT device fallback must not hide a kernel failure."""
+    import os
+
+    if os.getenv("FLYBY_TEST_METAL") != "1":
+        pytest.skip("Set FLYBY_TEST_METAL=1 with parakeet[metal] and a Metal device")
+    monkeypatch.setenv("PARAKEET_DEVICE_FALLBACK", "error")
+    from flyby import ClonalityRow, DepthBin, fit_clonality, profile_cn
+
+    backend = "parakeet:mps"
+    assert cn.resolve_array_backend(backend) == "parakeet:metal"
+    panel = {"A": "ACCT" * 200, "B": "TTGC" * 200}
+    seqs = [*panel.values(), "N" * 75, "ACCT" * 8 + "N" + "TTGC" * 8] * 300
+    expected, _ = count_allele_reads_from_sequences(seqs, panel, backend="numpy")
+    counts, used = count_allele_reads_from_sequences(seqs, panel, backend=backend)
+    assert used == "parakeet:metal" and expected == counts
+    bins = [DepthBin("1", i, i + 1, 30 if i < 30 else 15, 30) for i in range(42)]
+    ref = profile_cn(bins, backend="numpy", min_purity=1, max_purity=1)
+    cn_result = profile_cn(bins, backend=backend, min_purity=1, max_purity=1)
+    assert cn_result.backend_used == "parakeet:metal" and cn_result.segments == ref.segments
+    rows = [ClonalityRow(str(i), "T", 20, i + 5, 2, 1, 1, 1.0) for i in range(8)]
+    fit = fit_clonality(rows, backend=backend)
+    assert fit.backend_used == "numpy"
+    assert fit.variants == fit_clonality(rows, backend="numpy").variants
+    assert any("float64" in message for message in fit.fit_health["warnings"])

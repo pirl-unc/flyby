@@ -99,7 +99,7 @@ def encode_kmers_2bit(seq: str, k: int = 21) -> list[int]:
     rev = 0
     valid_run = 0
     out: list[int] = []
-    for ch in seq.encode("ascii", errors="ignore"):
+    for ch in seq.encode("ascii", errors="replace"):
         code = _BASE_TO_2BIT.get(ch)
         if code is None:
             fwd = 0
@@ -180,12 +180,20 @@ def count_allele_reads_from_sequences(
     Uses ``parakeet.FrozenHashTable`` when Parakeet is installed, falling back to an
     exact-parity Python dictionary lookup otherwise.
     """
+    if not 1 <= k <= 31 or min_hits_per_read < 1:
+        raise ValueError("Expected positive min_hits_per_read and k in [1, 31]")
+    resolved = resolve_array_backend(backend)
+    if k == 21 and len(allele_sequences) == 2 and resolved.startswith("parakeet:"):
+        from ._hla_kernel import count_pair
+
+        return count_pair(
+            sequences, tuple(sorted(allele_sequences.items())), min_hits_per_read, on_assignment, resolved
+        )
     keys, vals, ordered = build_discriminating_kmer_index(allele_sequences, k=k)
     counts = {a: 0 for a in ordered}
     if len(keys) == 0:
         return counts, "python"
 
-    resolved = resolve_array_backend(backend)
     use_parakeet = resolved.startswith("parakeet:") and len(keys) > 0
     sub_backend = resolved.split(":", 1)[1] if use_parakeet else ""
 
@@ -309,7 +317,7 @@ def count_allele_reads_from_bam(
     genes = {normalize_allele(a)[1] for a in allele_sequences}
     if region is None:
         counts: dict[str, int] = {}
-        used = "python"
+        backends = set()
         for gene in sorted(genes):
             refs = {a: s for a, s in allele_sequences.items() if normalize_allele(a)[1] == gene}
             seqs = iter_bam_region_sequences(
@@ -317,7 +325,8 @@ def count_allele_reads_from_bam(
             )
             subcounts, used = count_allele_reads_from_sequences(seqs, refs, k=k, backend=backend)
             counts.update(subcounts)
-        return counts, used
+            backends.add(used)
+        return counts, ",".join(sorted(backends)) or "python"
     seqs = iter_bam_region_sequences(bam_path, region, reference_filename=reference_filename)
     return count_allele_reads_from_sequences(seqs, allele_sequences, k=k, backend=backend)
 

@@ -30,6 +30,7 @@ Repository = "https://github.com/pirl-unc/flyby"
 Issues = "https://github.com/pirl-unc/flyby/issues"
 
 [project.optional-dependencies]
+arrow = ["pyarrow>=16"]
 parakeet = [
     "parakeet>=2.1.0,<3",
 ]
@@ -43,6 +44,7 @@ bam = [
 ]
 singlecell = ["anndata>=0.10", "pandas>=3,<4"]
 all = [
+    "pyarrow>=16",
     "argcomplete>=3",
     "anndata>=0.10",
     "parakeet>=2.1.0,<3",

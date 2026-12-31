@@ -376,7 +376,7 @@ def _copy_number(
     rna: RnaContextResult | None,
     warnings: list[str],
 ):
-    anchors = purity_snvs(mutations)
+    anchors = purity_snvs(mutations) if bins is not None else []
     prior = rna.rna_purity_estimate if rna and rna.rna_purity_confidence in {"medium", "high"} else None
     if cfg.rna_purity_prior is not None:
         prior = cfg.rna_purity_prior

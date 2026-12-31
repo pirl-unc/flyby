@@ -91,9 +91,13 @@ def resolve_array_backend(requested: str = "auto") -> str:
             return "numpy"
         if requested.startswith("parakeet:"):
             sub = requested.split(":", 1)[1]
+            if sub == "mps":
+                sub = "metal"
             if avail.get(sub) != "ok":
-                raise RuntimeError(f"Parakeet backend {sub!r} is unavailable: {avail.get(sub)}")
-            return requested
+                reason = avail.get(sub) or "unknown backend"
+                hint = " Check the Metal device and install parakeet[metal]." if sub == "metal" else ""
+                raise RuntimeError(f"Parakeet backend {sub!r} is unavailable: {reason}.{hint}")
+            return f"parakeet:{sub}"
         for candidate in ("cuda", "openmp", "gcd", "threads", "c", "metal"):
             if avail.get(candidate) == "ok":
                 return f"parakeet:{candidate}"
@@ -281,45 +285,34 @@ def load_somatic_snv_vafs(
 
 def gc_normalize_log2_ratios(bins: Sequence[DepthBin]) -> list[float]:
     """Compute autosomal-scaled and GC-corrected ``log2(tumor/normal)`` depth ratios."""
-    auto_pairs = [
-        (b.tumor_depth, b.normal_depth)
-        for b in bins
-        if canonical_chrom(b.chrom) in AUTOSOMES and b.normal_depth > 0.0 and b.tumor_depth > 0.0
-    ]
-    if not auto_pairs:
-        auto_pairs = [(b.tumor_depth, b.normal_depth) for b in bins if b.normal_depth > 0.0 and b.tumor_depth > 0.0]
-    if not auto_pairs:
-        return [0.0 for _ in bins]
+    autosomal = np.fromiter((canonical_chrom(b.chrom) in AUTOSOMES for b in bins), bool, count=len(bins))
+    tumor = np.asarray([b.tumor_depth for b in bins], dtype=float)
+    normal = np.asarray([b.normal_depth for b in bins], dtype=float)
+    positive = (normal > 0) & (tumor > 0)
+    selected = positive & autosomal
+    if not selected.any():
+        if not positive.any():
+            return [0.0] * len(bins)
+        selected = positive
+    scale = np.median(normal[selected]) / np.median(tumor[selected])
+    ratio = np.ones(len(bins))
+    np.divide(tumor * scale, normal, out=ratio, where=positive)
+    raw = np.log2(np.maximum(1e-4, ratio))
+    raw[(normal > 0) & (tumor <= 0)] = -4.0
 
-    med_t = statistics.median([t for t, _ in auto_pairs])
-    med_n = statistics.median([n for _, n in auto_pairs])
-    scale = (med_n / med_t) if med_t > 0.0 else 1.0
-
-    raw: list[float] = []
-    gc_buckets: dict[int, list[float]] = {}
-    for b in bins:
-        if b.normal_depth <= 0.0:
-            lr = 0.0
-        elif b.tumor_depth <= 0.0:
-            lr = -4.0
-        else:
-            lr = math.log2(max(1e-4, (b.tumor_depth * scale) / b.normal_depth))
-        raw.append(lr)
-        if b.gc_fraction is not None and canonical_chrom(b.chrom) in AUTOSOMES:
-            bucket = round(max(0.20, min(0.75, b.gc_fraction)) * 20)
-            gc_buckets.setdefault(bucket, []).append(lr)
-
-    bucket_bias = {k: statistics.median(v) for k, v in gc_buckets.items() if len(v) >= 10}
-    corrected = raw
-    if bucket_bias:
-        keys = sorted(bucket_bias)
-        gc = np.array([b.gc_fraction if b.gc_fraction is not None else np.nan for b in bins])
-        bias = np.interp(gc * 20, keys, [bucket_bias[k] for k in keys])
-        corrected = (np.asarray(raw) - np.nan_to_num(bias)).tolist()
-
-    auto_corr = [r for r, b in zip(corrected, bins, strict=True) if canonical_chrom(b.chrom) in AUTOSOMES]
-    center = statistics.median(auto_corr) if auto_corr else statistics.median(corrected)
-    return [r - center for r in corrected]
+    gc = np.asarray([b.gc_fraction for b in bins], dtype=float)
+    if np.isfinite(gc).any():
+        buckets = np.rint(np.clip(gc, 0.20, 0.75) * 20)
+        keys, bias = [], []
+        for bucket in range(4, 16):
+            mask = (buckets == bucket) & autosomal
+            if np.count_nonzero(mask) >= 10:
+                keys.append(bucket)
+                bias.append(np.median(raw[mask]))
+        if keys:
+            raw -= np.nan_to_num(np.interp(gc * 20, keys, bias))
+    center = np.median(raw[autosomal] if autosomal.any() else raw)
+    return (raw - center).tolist()
 
 
 def segment_chromosome_bins(
@@ -334,6 +327,8 @@ def segment_chromosome_bins(
 ) -> list[tuple[int, int]]:
     """Binary-segment sorted single-chromosome bins over ``(log2_ratio, minor_baf)`` with gap and SV hints."""
     n = len(bins)
+    if n != len(log2rs) or min_bins < 1:
+        raise ValueError("Expected one log2 ratio per bin and a positive minimum segment size")
     if n == 0:
         return []
 
@@ -350,10 +345,11 @@ def segment_chromosome_bins(
 
     # Reduction in residual sum of squares for every possible split.
     lr_sum = np.r_[0.0, np.cumsum(log2rs)]
-    baf = np.asarray([b.minor_baf for b in bins], dtype=float)
-    baf_sum = np.r_[0.0, np.nancumsum(baf)]
-    baf_n = np.r_[0, np.cumsum(np.isfinite(baf))]
-    use_baf = not ignore_baf and baf_n[-1] > 0
+    use_baf = not ignore_baf and any(b.minor_baf is not None for b in bins)
+    if use_baf:
+        baf = np.asarray([b.minor_baf for b in bins], dtype=float)
+        baf_sum = np.r_[0.0, np.nancumsum(baf)]
+        baf_n = np.r_[0, np.cumsum(np.isfinite(baf))]
     spans: list[tuple[int, int]] = []
     pending = list(itertools.pairwise(sorted(hard_splits)))
     while pending:
@@ -601,6 +597,8 @@ def profile_cn(
         and ploidy_grid_points >= 1
     ):
         raise ValueError("Invalid CN grid or minimum segment size")
+    if ploidy_grid_points == 1 and min_ploidy != max_ploidy:
+        raise ValueError("Use at least two ploidy grid points, or set a fixed ploidy")
     if purity_grid_points == 1 and min_purity != max_purity:
         raise ValueError("Use at least two purity grid points, or set a fixed purity")
     if rna_purity_weight == 0:
@@ -609,7 +607,7 @@ def profile_cn(
         raise ValueError("RNA purity prior must be in (0, 1]")
     if segmentation_penalty is None:
         segmentation_penalty = 0.08 * (1.8 if assay != "wgs" else 1) * (1.5 if preservation == "ffpe" else 1)
-    if segmentation_penalty < 0 or wes_window_bp < 0 or rna_purity_weight < 0:
+    if not all(math.isfinite(x) and x >= 0 for x in (segmentation_penalty, wes_window_bp, rna_purity_weight)):
         raise ValueError("Penalties, window size and prior weight must be nonnegative")
     if not bins:
         raise ValueError("profile_cn requires at least one DepthBin")
@@ -619,10 +617,12 @@ def profile_cn(
         if (
             b.n_het_snps < 0
             or (b.gc_fraction is not None and not 0 <= b.gc_fraction <= 1)
-            or any(x is not None and (not math.isfinite(x) or x < 0) for x in (b.h1_depth, b.h2_depth))
+            or (b.h1_depth is not None and not 0 <= b.h1_depth < math.inf)
+            or (b.h2_depth is not None and not 0 <= b.h2_depth < math.inf)
             or b.start < 0
             or b.end <= b.start
-            or not all(math.isfinite(x) and x >= 0 for x in [b.normal_depth, b.tumor_depth])
+            or not 0 <= b.normal_depth < math.inf
+            or not 0 <= b.tumor_depth < math.inf
             or (b.minor_baf is not None and not 0 <= b.minor_baf <= 0.5)
         ):
             raise ValueError(f"Invalid depth bin: {b}")
@@ -673,6 +673,8 @@ def profile_cn(
     def group_key(item: tuple[DepthBin, float]) -> tuple[str, bool, int]:
         b = item[0]
         cc = canonical_chrom(b.chrom)
+        if cc not in regions:
+            return cc, False, 0
         par = is_par_interval(cc, b.start, b.end, genome_build=genome_build)
         region = sum(b.start + b.end >= 2 * boundary for pair in regions.get(cc, ()) for boundary in pair)
         return cc, par, region

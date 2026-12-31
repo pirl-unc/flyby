@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import asdict
+from itertools import islice
 
 import numpy as np
 
@@ -92,16 +93,19 @@ class SegmentIndex:
             self.by_chrom[s.chrom].append(s)
         for group in self.by_chrom.values():
             group.sort(key=lambda s: s.start)
+        self.starts = {c: [s.start for s in group] for c, group in self.by_chrom.items()}
 
     def find(self, v: Variant) -> CopyNumberSegment | None:
-        group = self.by_chrom.get(v.chrom, [])
-        i = bisect_right(group, v.pos - 1, key=lambda s: s.start) - 1
+        group = self.by_chrom.get(v.chrom)
+        if not group:
+            return None
+        i = bisect_right(self.starts[v.chrom], v.pos - 1) - 1
         return group[i] if i >= 0 and group[i].end >= v.pos else None
 
 
 def mutation_context(v: Variant, index: SegmentIndex, sex: str, build: str) -> tuple[int, int, int, str]:
     seg = index.find(v)
-    normal = normal_cn_for_interval(v.chrom, v.pos - 1, v.pos, sex, build)
+    normal = 2 if v.chrom in AUTOSOMES else normal_cn_for_interval(v.chrom, v.pos - 1, v.pos, sex, build)
     if seg:
         return normal, seg.cn_major, seg.cn_minor, "segment"
     return normal, 1, int(normal == 2), "assumed_normal_cn"
@@ -140,6 +144,8 @@ def exclusion(
     if (v.depth or 0) < min_depth or (v.alt_count or 0) < min_alt:
         return "insufficient_counts"
     ceiling = purity * (major if major is not None else (total + 1) // 2) / (purity * total + (1 - purity) * normal)
+    if v.vaf <= ceiling + 0.01:
+        return ""
     tolerance = 3 * math.sqrt(ceiling * (1 - ceiling) / max(1, v.depth or 0))
     if v.vaf > ceiling + max(0.01, tolerance):
         return "vaf_cn_conflict"
@@ -184,17 +190,56 @@ def clonality_rows(
     return rows
 
 
-def mutation_table(profile: TumorProfile):
+MUTATION_COLUMNS = (
+    "chrom",
+    "pos",
+    "ref",
+    "alt",
+    "depth",
+    "alt_count",
+    "vaf",
+    "normal_depth",
+    "normal_alt",
+    "coding",
+    "effects",
+    "rna_depth",
+    "rna_alt",
+    "read_bias",
+    "mutation_id",
+    "cn_source",
+    "cn_total",
+    "cn_major",
+    "cn_minor",
+    "cellular_prevalence_std",
+    "normal_cn",
+    "fit_status",
+    "cluster_id",
+    "ccf",
+    "cluster_probability",
+    "ccf_single_copy",
+    "ccf_sensitivity_low",
+    "ccf_sensitivity_high",
+)
+
+
+def mutation_rows(profile: TumorProfile):
     """Yield every passing variant with fit, exclusion reason and sensitivity to purity and multiplicity."""
     index = SegmentIndex(profile.cn)
     settings = profile.metadata.get("settings", {})
     sex = profile.cn.inferred_sex if profile.cn else settings.get("inferred_sex") or "unknown"
-    fits = {x.mutation_id: x for x in profile.clonality.variants} if profile.clonality else {}
+    fits = (
+        {x.mutation_id: x for x in profile.clonality.variants if x.sample_id == profile.sample_id}
+        if profile.clonality
+        else {}
+    )
+    bias = profile.qc.get("snv_bias", {})
+    no_fit = "outside_fit_budget" if settings.get("fit_mutations", True) else "fit_disabled"
     p = profile.purity
     for v in profile.mutations:
         normal, major, minor, source = mutation_context(v, index, sex, profile.genome_build)
         total = major + minor
-        fit = fits.get(v.mutation_id)
+        key = v.mutation_id
+        fit = fits.get(key)
         reason = exclusion(
             v,
             normal,
@@ -206,35 +251,73 @@ def mutation_table(profile: TumorProfile):
             major=major,
             genome_build=profile.genome_build,
         )
-        row = asdict(v)
-        row["effects"] = ",".join(f"{g}:{e}" for g, e in v.effects)
-        check = profile.qc.get("snv_bias", {}).get(v.mutation_id)
-        row["read_bias"] = (",".join(check["flags"]) or "none_flagged") if check else "unassessed"
-        row.update(
-            mutation_id=v.mutation_id,
-            cn_source=source,
-            cn_total=total,
-            cn_major=major,
-            cn_minor=minor,
-            cellular_prevalence_std=fit.cellular_prevalence_std if fit else None,
-            normal_cn=normal,
-            fit_status=reason
-            or ("fitted" if fit else "outside_fit_budget" if settings.get("fit_mutations", True) else "fit_disabled"),
-            cluster_id=fit.cluster_id if fit else None,
-            ccf=fit.cellular_prevalence if fit else None,
-            cluster_probability=fit.cluster_assignment_prob if fit else None,
-            ccf_single_copy=None,
-            ccf_sensitivity_low=None,
-            ccf_sensitivity_high=None,
-        )
+        check = bias.get(key)
+        read_bias = (",".join(check["flags"]) or "none_flagged") if check else "unassessed"
+        single = low = high = None
         if reason in ("", "insufficient_counts") and p.estimate and v.vaf is not None:
+            lower = max(1e-6, p.lower if p.lower is not None else p.estimate)
+            upper = p.upper or p.estimate
+            single = round(min(1.0, v.vaf * (total + normal * (1 - p.estimate) / max(1e-6, p.estimate))), 4)
+            low = round(min(1.0, v.vaf * (total + normal * (1 - upper) / max(1e-6, upper)) / max(1, major)), 4)
+            high = round(min(1.0, v.vaf * (total + normal * (1 - lower) / lower)), 4)
+        yield (
+            v.chrom,
+            v.pos,
+            v.ref,
+            v.alt,
+            v.depth,
+            v.alt_count,
+            v.vaf,
+            v.normal_depth,
+            v.normal_alt,
+            v.coding,
+            ",".join(f"{g}:{e}" for g, e in v.effects) if v.effects else "",
+            v.rna_depth,
+            v.rna_alt,
+            read_bias,
+            key,
+            source,
+            total,
+            major,
+            minor,
+            fit.cellular_prevalence_std if fit else None,
+            normal,
+            reason or ("fitted" if fit else no_fit),
+            fit.cluster_id if fit else None,
+            fit.cellular_prevalence if fit else None,
+            fit.cluster_assignment_prob if fit else None,
+            single,
+            low,
+            high,
+        )
 
-            def implied(purity: float, m: int = 1) -> float:
-                return round(min(1.0, float(v.vaf or 0) * (total + normal * (1 - purity) / max(1e-6, purity)) / m), 4)
 
-            row.update(
-                ccf_single_copy=implied(p.estimate),
-                ccf_sensitivity_low=implied(p.upper or p.estimate, max(major, 1)),
-                ccf_sensitivity_high=implied(p.lower if p.lower is not None else p.estimate),
-            )
-        yield row
+def mutation_table(profile: TumorProfile):
+    """Yield named records for callers that need dictionaries."""
+    for values in mutation_rows(profile):
+        yield dict(zip(MUTATION_COLUMNS, values, strict=True))
+
+
+def mutation_batches(profile: TumorProfile, batch_size: int = 8192):
+    """Stream Arrow RecordBatches with a fixed, nullable schema, including all-null batches."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    pa = importlib.import_module("pyarrow")
+    texts = {"chrom", "ref", "alt", "effects", "read_bias", "mutation_id", "cn_source", "fit_status"}
+    floats = {
+        "vaf",
+        "cellular_prevalence_std",
+        "ccf",
+        "cluster_probability",
+        "ccf_single_copy",
+        "ccf_sensitivity_low",
+        "ccf_sensitivity_high",
+    }
+    types = {**dict.fromkeys(texts, pa.string()), **dict.fromkeys(floats, pa.float64()), "coding": pa.bool_()}
+    schema = pa.schema([(name, types.get(name, pa.int64())) for name in MUTATION_COLUMNS])
+    rows = mutation_rows(profile)
+    while chunk := list(islice(rows, batch_size)):
+        arrays = [
+            pa.array(values, type=field.type) for values, field in zip(zip(*chunk, strict=True), schema, strict=True)
+        ]
+        yield pa.RecordBatch.from_arrays(arrays, schema=schema)

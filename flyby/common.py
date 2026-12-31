@@ -1,6 +1,7 @@
 """Shared input conventions and thresholds."""
 
 import gzip
+from functools import lru_cache
 from pathlib import Path
 from typing import IO, Any
 
@@ -67,6 +68,7 @@ def alignment(path: str | Path, reference_filename: str | Path | None = None, *,
     return bam
 
 
+@lru_cache(maxsize=512)
 def canonical_chrom(chrom: str) -> str:
     """Normalize contig names to ``chr1..chr22``, ``chrX``, ``chrY``, ``chrM``."""
     raw = chrom.strip()

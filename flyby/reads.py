@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import random
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -159,6 +160,38 @@ def usable_alignment(read: Any) -> bool:
     return not read.flag & 0xF04 and read.mapping_quality >= 20
 
 
+def _target_windows(intervals: Iterable[tuple[int, int]]):
+    """Share one indexed seek for nearby targets. Retain the individual intervals."""
+    group: list[tuple[int, int]] = []
+    stop = 0
+    for start, end in sorted(set(intervals)):
+        if group and (start > stop + 1000 or end - group[0][0] > 100_000 or len(group) >= 1024):
+            yield group
+            group = []
+            stop = 0
+        group.append((start, end))
+        stop = max(stop, end)
+    if group:
+        yield group
+
+
+def _target_depth(bam, name: str, intervals: list[tuple[int, int]]):
+    for group in _target_windows(intervals):
+        ends = list(itertools.accumulate((b for _, b in group), max))
+        totals = [0] * len(group)
+        for read in bam.fetch(name, group[0][0], ends[-1]):
+            if not usable_alignment(read) or read.reference_end is None:
+                continue
+            # The prefix maximum keeps nested intervals searchable.
+            for i in range(bisect_right(ends, read.reference_start), len(group)):
+                start, end = group[i]
+                if start >= read.reference_end:
+                    break
+                totals[i] += read.get_overlap(start, end)
+        for (start, end), count in zip(group, totals, strict=True):
+            yield start, end, count / (end - start)
+
+
 def alignment_depth(
     path: str | Path,
     *,
@@ -173,18 +206,21 @@ def alignment_depth(
     with alignment(path, reference_filename) as bam:
         names = reference_names(bam)
         if targets:
+            intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            lengths = dict(zip(bam.references, bam.lengths, strict=True))
             with open_text(targets) as f:
                 for line in f:
                     if line.startswith(("#", "track", "browser")) or not line.strip():
                         continue
                     raw, s, e, *_ = line.split()
                     chrom, start, end = canonical_chrom(raw), int(s), int(e)
-                    if chrom not in names or not 0 <= start < end:
+                    if chrom not in names or not 0 <= start < end <= lengths[names[chrom]]:
                         raise ValueError(f"Invalid or missing BED target {line.strip()}")
-                    bases = sum(
-                        r.get_overlap(start, end) for r in bam.fetch(names[chrom], start, end) if usable_alignment(r)
-                    )
-                    depth[chrom, start, end] = bases / (end - start)
+                    intervals[chrom].append((start, end))
+                    depth[chrom, start, end] = 0.0
+            for chrom, spans in intervals.items():
+                for start, end, value in _target_depth(bam, names[chrom], spans):
+                    depth[chrom, start, end] = value
         else:
             for chrom, name in names.items():
                 if chrom not in NUCLEAR_CHROMS:
@@ -224,14 +260,21 @@ def depth_from_bams(
     if reference_filename:
         with pysam_module().FastaFile(str(reference_filename)) as fasta:
             names = reference_names(fasta)
-            for key in tumor:
-                chrom, start, end = key
-                if chrom not in names or end > fasta.get_reference_length(names[chrom]):
-                    raise ValueError(f"Inconsistent reference for depth interval {key}")
-                seq = fasta.fetch(names[chrom], start, end).upper()
-                n = sum(seq.count(base) for base in "ACGT")
-                if n:
-                    gc[key] = (seq.count("G") + seq.count("C")) / n
+            intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            for chrom, start, end in tumor:
+                intervals[chrom].append((start, end))
+            for chrom, spans in intervals.items():
+                if chrom not in names or max(b for _, b in spans) > fasta.get_reference_length(names[chrom]):
+                    raise ValueError(f"Inconsistent reference for depth intervals on {chrom}")
+                for group in _target_windows(spans):
+                    left = group[0][0]
+                    sequence = fasta.fetch(names[chrom], left, max(b for _, b in group)).upper()
+                    for start, end in group:
+                        seq = sequence[start - left : end - left]
+                        g_c = seq.count("G") + seq.count("C")
+                        n = g_c + seq.count("A") + seq.count("T")
+                        if n:
+                            gc[chrom, start, end] = g_c / n
     return tuple(DepthBin(*key, tumor[key], normal[key], gc_fraction=gc.get(key)) for key in tumor)
 
 
@@ -429,9 +472,12 @@ def supplement_counts(
         r.update(pileup_counts(rna, unmeasured, reference_filename=reference_filename).get("bulk", {}))
     out = []
     for v in variants:
+        if v.mutation_id not in t and v.mutation_id not in n and v.mutation_id not in r:
+            out.append(v)
+            continue
         # Only a new tumor measurement should replace FORMAT/AF. Its integer
         # counts may have been rounded from the original fraction.
-        tumor_counts = t.get(v.mutation_id) if v.alt_count is None else None
+        tumor_counts = t.get(v.mutation_id) if v.alt_count is None or v.depth is None else None
         d, a = tumor_counts or (v.depth, v.alt_count)
         nd, na = n.get(v.mutation_id, (v.normal_depth, v.normal_alt))
         rd, ra = r.get(v.mutation_id, (v.rna_depth, v.rna_alt))
@@ -469,17 +515,30 @@ def candidate_cell_snvs(
             for line in f:
                 if line.strip() and not line.startswith(("#", "track", "browser")):
                     c, a, b, *_ = line.split()
+                    if not 0 <= int(a) < int(b):
+                        raise ValueError(f"Invalid BED target {line.strip()}")
                     intervals[canonical_chrom(c)].append((int(a), int(b)))
     with alignment(bam_path, reference) as bam, pysam.FastaFile(str(reference)) as fasta:
         names = reference_names(fasta)
-        for chrom, name in reference_names(bam).items():
-            if chrom not in NUCLEAR_CHROMS:
+        contigs = reference_names(bam)
+        if targets and intervals.keys() - contigs.keys():
+            raise ValueError("Missing target chromosome in alignment")
+        for chrom, name in contigs.items():
+            if chrom not in NUCLEAR_CHROMS or (targets and chrom not in intervals):
                 continue
             if chrom not in names or bam.get_reference_length(name) != fasta.get_reference_length(names[chrom]):
                 raise ValueError(f"Missing or inconsistent reference for {chrom}")
             start = -1
             bases = ""
-            spans = sorted(intervals[chrom]) if targets else [(0, bam.get_reference_length(name))]
+            length = bam.get_reference_length(name)
+            spans: list[tuple[int, int]] = []
+            for left, right in sorted(intervals[chrom]) if targets else [(0, length)]:
+                if right > length:
+                    raise ValueError(f"BED target exceeds {chrom} length")
+                if spans and left <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+                else:
+                    spans.append((left, right))
             columns = (col for a, b in spans for col in bam.pileup(name, a, b, **_PILEUP_OPTIONS))
             for col in columns:
                 if col.nsegments < 6:
@@ -525,30 +584,10 @@ def candidate_cell_snvs(
     return dict(results)
 
 
-def germline_evidence(
-    bins: Sequence[DepthBin],
-    path: str | Path,
-    normal: str | Path,
-    tumor: str | Path,
-    rna: str | Path | None = None,
-    *,
-    reference_filename: str | Path | None = None,
-    max_sites: int = 20000,
-) -> tuple[tuple[DepthBin, ...], dict[str, Any]]:
-    """Use supplied biallelic germline sites for observed BAF and opposite-homozygote checks."""
-    from bisect import bisect_right
-
-    # Sample positions without holding millions of genotypes in memory or
-    # requiring a sample selector for a multisample germline sites resource.
-    rng = random.Random(0)
-    if max_sites < 1:
-        raise ValueError("Expected a positive germline site budget")
-    # Reservoir-sample groups of adjacent sites. This shares seeks and
-    # preserves local heterozygote density for within-bin BAF medians.
-    batch_size = min(8, max_sites)
-    batches: list[list[Variant]] = []
-    current: list[Variant] = []
-    seen = 0
+def _germline_sites(path: str | Path) -> Iterable[tuple[str, int, str, str]]:
+    """Collapse consecutive duplicates and reject split ALTs before sampling."""
+    previous = None
+    conflict = False
     header = False
     with open_text(path) as f:
         for line in f:
@@ -562,23 +601,65 @@ def germline_evidence(
             ref, alt = ref.upper(), alt.upper()
             if filt not in ("PASS", ".") or len(ref) != 1 or len(alt) != 1:
                 continue
-            if ref not in "ACGT" or alt not in "ACGT" or ref == alt or canonical_chrom(c) not in AUTOSOMES | {"chrX"}:
+            chrom = canonical_chrom(c)
+            if ref not in "ACGT" or alt not in "ACGT" or ref == alt or (chrom not in AUTOSOMES and chrom != "chrX"):
                 continue
-            current.append(Variant(c, int(pos), ref, alt))
-            if len(current) == batch_size:
-                seen += 1
-                budget = (max_sites + batch_size - 1) // batch_size
-                index = seen - 1 if seen <= budget else rng.randrange(seen)
-                if index == len(batches):
-                    batches.append(current)
-                elif index < len(batches):
-                    batches[index] = current
-                current = []
+            position = int(pos)
+            if position < 1:
+                raise ValueError("Germline positions must be positive")
+            site = (chrom, position, ref, alt)
+            if previous is not None:
+                if previous[:2] == site[:2]:
+                    conflict |= previous != site
+                    continue
+                if not conflict:
+                    yield previous
+            previous = site
+            conflict = False
     if not header:
         raise ValueError(f"Missing #CHROM header in {path}")
-    sites = list(itertools.chain.from_iterable(batches))
-    sites = (sites + current)[:max_sites]
-    sites.sort(key=lambda v: (v.chrom, v.pos))
+    if previous is not None and not conflict:
+        yield previous
+
+
+def germline_evidence(
+    bins: Sequence[DepthBin],
+    path: str | Path,
+    normal: str | Path,
+    tumor: str | Path,
+    rna: str | Path | None = None,
+    *,
+    reference_filename: str | Path | None = None,
+    max_sites: int = 20000,
+) -> tuple[tuple[DepthBin, ...], dict[str, Any]]:
+    """Use supplied biallelic germline sites for observed BAF and opposite-homozygote checks."""
+    # Sample positions without holding millions of genotypes in memory or
+    # requiring a sample selector for a multisample germline sites resource.
+    rng = random.Random(0)
+    if max_sites < 1:
+        raise ValueError("Expected a positive germline site budget")
+    # Reservoir-sample groups of adjacent sites. This shares seeks and
+    # preserves local heterozygote density for within-bin BAF medians.
+    batch_size = min(8, max_sites)
+    batches: list[list[tuple[str, int, str, str]]] = []
+    current: list[tuple[str, int, str, str]] = []
+    seen = 0
+    budget = (max_sites + batch_size - 1) // batch_size
+    for site in _germline_sites(path):
+        current.append(site)
+        if len(current) == batch_size:
+            seen += 1
+            index = seen - 1 if seen <= budget else rng.randrange(seen)
+            if index == len(batches):
+                batches.append(current)
+            elif index < len(batches):
+                batches[index] = current
+            current = []
+    # Materialize only sampled records. A recurrent record must not count as
+    # three heterozygotes. Exclude split multiallelic sites from biallelic BAF.
+    unique = set(itertools.islice(itertools.chain(*batches, current), max_sites))
+    multiplicity = Counter((c, pos) for c, pos, _, _ in unique)
+    sites = [Variant(c, pos, ref, alt) for c, pos, ref, alt in sorted(unique) if multiplicity[c, pos] == 1]
     n = pileup_counts(normal, sites, reference_filename=reference_filename).get("bulk", {})
     t = pileup_counts(tumor, sites, reference_filename=reference_filename).get("bulk", {})
     r = pileup_counts(rna, sites, reference_filename=reference_filename).get("bulk", {}) if rna else {}

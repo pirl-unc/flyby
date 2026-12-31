@@ -191,6 +191,28 @@ def check_clonality_fit_health(result: ClonalityResult) -> dict[str, Any]:
     }
 
 
+def _likelihood_groups(
+    ids: list[str], samples: list[str], by_mut: dict[str, dict[str, ClonalityRow]]
+) -> tuple[list[str], np.ndarray | None]:
+    """Group identical single-sample likelihood inputs, never rounded VAFs."""
+    if len(samples) != 1 or len(ids) < 128:
+        return ids, None
+    sample = samples[0]
+    representatives = []
+    lookup = {}
+    inverse = []
+    for mid in ids:
+        r = by_mut[mid][sample]
+        key = (r.ref_counts, r.alt_counts, r.normal_cn, r.major_cn, r.minor_cn, r.purity)
+        group = lookup.setdefault(key, len(lookup))
+        if group == len(representatives):
+            representatives.append(mid)
+        inverse.append(group)
+    if len(representatives) == len(ids):
+        return ids, None
+    return representatives, np.asarray(inverse, dtype=np.intp)
+
+
 def fit_clonality(
     rows: Sequence[ClonalityRow],
     *,
@@ -227,7 +249,8 @@ def fit_clonality(
         Variational fit summary and per-variant posterior CCF assignments.
     """
     if (
-        min(num_clusters, num_restarts, max_iters) < 1
+        not all(math.isfinite(x) for x in (precision, error_rate, dirichlet_alpha, convergence_tol))
+        or min(num_clusters, num_restarts, max_iters) < 1
         or num_grid_points < 2
         or precision <= 0
         or dirichlet_alpha <= 0
@@ -274,15 +297,18 @@ def fit_clonality(
     n_grid = num_grid_points
     n_clust = min(num_clusters, n_mut)
 
-    ref_arr = np.zeros((n_mut, n_samp, 1), dtype=np.float64)
-    alt_arr = np.zeros((n_mut, n_samp, 1), dtype=np.float64)
-    norm_arr = np.full((n_mut, n_samp, 1), 2.0, dtype=np.float64)
-    maj_arr = np.ones((n_mut, n_samp, 1), dtype=np.float64)
-    tot_arr = np.full((n_mut, n_samp, 1), 2.0, dtype=np.float64)
-    pur_arr = np.ones((n_mut, n_samp, 1), dtype=np.float64)
-    err_arr = np.full((n_mut, n_samp, 1), error_rate, dtype=np.float64)
+    representatives, inverse = _likelihood_groups(mut_ids, sample_ids, by_mut)
+    n_groups = len(representatives)
+    weights = np.bincount(inverse).astype(np.float64)[:, None] if inverse is not None else None
+    ref_arr = np.zeros((n_groups, n_samp, 1), dtype=np.float64)
+    alt_arr = np.zeros((n_groups, n_samp, 1), dtype=np.float64)
+    norm_arr = np.full((n_groups, n_samp, 1), 2.0, dtype=np.float64)
+    maj_arr = np.ones((n_groups, n_samp, 1), dtype=np.float64)
+    tot_arr = np.full((n_groups, n_samp, 1), 2.0, dtype=np.float64)
+    pur_arr = np.ones((n_groups, n_samp, 1), dtype=np.float64)
+    err_arr = np.full((n_groups, n_samp, 1), error_rate, dtype=np.float64)
 
-    for i, mid in enumerate(mut_ids):
+    for i, mid in enumerate(representatives):
         for j, sid in enumerate(sample_ids):
             cell = by_mut[mid].get(sid)
             if cell is None:
@@ -303,7 +329,7 @@ def fit_clonality(
     gamma_fn: Any = compile_clonality_kernel(sub_backend, cavi_gamma_logits) if use_parakeet else cavi_gamma_logits
 
     # Marginalize uniformly over allowed integer multiplicities m in 1..major_cn.
-    log_lik = np.full((n_mut, n_samp, n_grid), -np.inf, dtype=np.float64)
+    log_lik = np.full((n_groups, n_samp, n_grid), -np.inf, dtype=np.float64)
     beta = density == "beta-binomial"
     fn = beta_binomial_loglik_mult_f64 if beta else binomial_loglik_mult_f64
     kernel: Any = compile_clonality_kernel(sub_backend, fn) if use_parakeet else fn
@@ -318,15 +344,15 @@ def fit_clonality(
         log_lik[valid] = np.logaddexp(log_lik[valid], ll_m.reshape(-1, n_grid))
     log_lik -= np.log(maj_arr)
     log_lik[~observed] = 0
-    log_lik_flat = log_lik.reshape((n_mut, n_samp * n_grid))
+    log_lik_flat = log_lik.reshape((n_groups, n_samp * n_grid))
 
     # Empirical MAP CCF per mutation for deterministic symmetry-breaking initialization.
     map_idx = np.argmax(log_lik.sum(axis=1), axis=1)
-    map_ccf = grid_1d[map_idx]
+    map_ccf = grid_1d[map_idx if inverse is None else map_idx[inverse]]
 
     rng = np.random.default_rng(seed)
     best_elbo = -math.inf
-    best_gamma = np.ones((n_mut, n_clust), dtype=np.float64) / n_clust
+    best_gamma = np.ones((n_groups, n_clust), dtype=np.float64) / n_clust
     best_theta = np.ones((n_clust, n_samp, n_grid), dtype=np.float64) / n_grid
     best_iters = 0
     best_conv = False
@@ -342,6 +368,12 @@ def fit_clonality(
         gamma_logits -= np.max(gamma_logits, axis=1, keepdims=True)
         gamma = np.exp(gamma_logits)
         gamma /= np.sum(gamma, axis=1, keepdims=True)
+        # Preserve the full seeded initialization draw, including random
+        # restarts. Sum posterior mass only after each row is normalized.
+        if inverse is not None:
+            mass = np.column_stack([np.bincount(inverse, weights=col) for col in gamma.T])
+        else:
+            mass = gamma
 
         prev_elbo = -math.inf
         converged = False
@@ -350,12 +382,12 @@ def fit_clonality(
 
         for it in range(1, max_iters + 1):
             iters = it
-            nk = np.sum(gamma, axis=0)
+            nk = np.sum(mass, axis=0)
             alpha_k = dirichlet_alpha + nk
             psi_sum = digamma_scalar(float(np.sum(alpha_k)))
             log_pi = np.array([digamma_scalar(float(a)) - psi_sum for a in alpha_k], dtype=np.float64)
 
-            theta_logits = np.asarray(theta_fn(gamma, log_lik_flat), dtype=np.float64).reshape(
+            theta_logits = np.asarray(theta_fn(mass, log_lik_flat), dtype=np.float64).reshape(
                 (n_clust, n_samp, n_grid)
             )
             theta_logits -= np.max(theta_logits, axis=2, keepdims=True)
@@ -368,7 +400,12 @@ def fit_clonality(
             lse = g_max + np.log(np.sum(np.exp(g_logits - g_max), axis=1, keepdims=True))
             gamma = np.exp(g_logits - lse)
 
-            elbo = float(np.sum(lse)) - float(np.sum(theta * np.log(np.maximum(theta, 1e-300))))
+            # Following the first update, group members have identical
+            # responsibilities. Both sufficient statistics and ELBO need
+            # the number of observations represented by each row.
+            mass = gamma if weights is None else gamma * weights
+            log_z = np.sum(lse if weights is None else lse * weights)
+            elbo = float(log_z) - float(np.sum(theta * np.log(np.maximum(theta, 1e-300))))
             # q(pi) is Dirichlet, q(theta) has a uniform discrete prior.
             kl = (
                 math.lgamma(float(alpha_k.sum()))
@@ -392,6 +429,9 @@ def fit_clonality(
             best_conv = converged
 
     # Merge near-identical clusters (including tied split-mass clones) and sort descending by CCF.
+    if inverse is not None:
+        best_gamma = best_gamma[inverse]
+        observed = observed[inverse]
     hard_cluster = np.argmax(best_gamma, axis=1)
     cluster_mean_ccf = np.sum(best_theta * grid_3d, axis=2)  # [K, S]
     cluster_var_ccf = np.maximum(0.0, np.sum(best_theta * (grid_3d**2), axis=2) - cluster_mean_ccf**2)
@@ -436,8 +476,11 @@ def fit_clonality(
     merged_gamma = np.where(row_sums > 0.0, merged_gamma / np.maximum(row_sums, 1e-12), 1.0 / max(1, n_final))
 
     variants: list[ClonalityVariantFit] = []
+    assignments = merged_gamma.argmax(axis=1).tolist()
+    means = [[round(float(x), 4) for x in row] for row in cluster_mean_ccf]
+    stds = [[round(float(x), 4) for x in row] for row in cluster_std_ccf]
     for i, mid in enumerate(mut_ids):
-        new_k = int(merged_gamma[i].argmax())
+        new_k = assignments[i]
         prob = float(merged_gamma[i, new_k])
         for j, sid in enumerate(sample_ids):
             if not observed[i, j]:
@@ -447,8 +490,8 @@ def fit_clonality(
                     mutation_id=mid,
                     sample_id=sid,
                     cluster_id=new_k,
-                    cellular_prevalence=round(float(cluster_mean_ccf[new_k, j]), 4),
-                    cellular_prevalence_std=round(float(cluster_std_ccf[new_k, j]), 4),
+                    cellular_prevalence=means[new_k][j],
+                    cellular_prevalence_std=stds[new_k][j],
                     cluster_assignment_prob=round(min(1.0, prob), 4),
                     is_coding=is_coding_map[mid],
                 )

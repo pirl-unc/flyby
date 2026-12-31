@@ -330,7 +330,7 @@ def _somatic_calls(src: Inputs, cfg: Settings, paths: Mapping, warnings: list[st
     if src.rna_vcf:
         measured = {}
         skipped = 0
-        for call in read_variants(src.rna_vcf, tumor_sample=src.rna_sample):
+        for call in merge_variants(read_variants(src.rna_vcf, tumor_sample=src.rna_sample)):
             if call.depth is None or call.alt_count is None:
                 skipped += 1
                 continue

@@ -50,3 +50,29 @@ file of cell barcodes via `--barcodes` with a FASTA reference for single-cell
 discovery. Omitting targets runs depth over the whole alignment. The script
 counts htslib fetch and pileup requests, not physical disk seeks. Use the HLA
 benchmark separately to isolate locus extraction and typing.
+
+## Simulated correctness checks
+
+Install the BAM, RNA and single-cell extras. The optional Parakeet extra
+exercises the compiled path. This command creates all fixtures in temporary
+directories. It exits on the first failed assertion and prints the seed.
+
+```sh
+python benchmarks/check_synthetic.py --seeds 24
+```
+
+CI runs the first four seeds on Python 3.12. The default local run uses 12.
+Each group of four covers 20%, 40%, 65% and 90% purity. Each specimen has
+ten chromosomes with known major/minor states and two cancer cell fractions
+(35% and 100%). The script reports the purity error and mean absolute CCF
+error over fitted mutations. It compares NumPy against the automatic backend
+with coverage bins in reverse order. Thresholds guard this particular fixture.
+
+Other checks cover BAM and CRAM depth and pileups against known primary
+reads, FASTQ marker detection on both strands, blind HLA template selection,
+allele counts, shuffled sparse vs dense cells, mixed SV and SNV records,
+compressed screen reuse, mutations.tsv and the Vaxrank allele export.
+
+The RNA check replays each bundled cohort center and exact mixtures of the
+two background templates. A match tests internal consistency. Estimating
+accuracy on independent samples requires separate data.

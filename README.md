@@ -75,9 +75,10 @@ indexed alignments and build-matched common SNP panel.
 flyby patient --manifest patient.yaml --sites-vcf panel.vcf.gz --as-of-day 42 -o qc.json
 ```
 
-Check `review_required` and each pair's status. This command screens for
-genetic agreement. It keeps the samples separate and leaves HLA typing and
-tumor profiling to their respective workflows.
+Check `review_required` and each pair's status. Add `--joint-hla` for
+[provisional patient HLA comparisons](docs/joint-hla.md) after all runs
+pass identity screening. This opt-in report contains allele names. Inspect
+`joint_hla.review_loci` and each decision before using the result.
 
 See [ranked HLA alternatives and validation](docs/hla-ranking.md) and the [development plan](docs/hla-development.md).
 

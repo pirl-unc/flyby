@@ -143,8 +143,13 @@ def profile_patient(
     max_sites: int = 1000,
     reference_filename: str | Path | None = None,
     as_of_day: int | None = None,
+    joint_hla: bool = False,
+    genomic_hla_fasta: str | Path | None = None,
+    coding_hla_fasta: str | Path | None = None,
 ) -> dict:
     """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
+    if not joint_hla and (genomic_hla_fasta or coding_hla_fasta):
+        raise ValueError("Use joint HLA typing with custom HLA references")
     root = Path(manifest).parent
     report = _manifest(Path(manifest), as_of_day)
     runs = report.pop("runs")
@@ -203,7 +208,7 @@ def profile_patient(
         )
         pairs.append(dict(left=left, right=right, shared_material=dependency, **stats))
     statuses = Counter(p["status"] for p in pairs)
-    return dict(
+    result = dict(
         schema="flyby-patient-qc-v1",
         flyby_version=__version__,
         **report,
@@ -213,3 +218,8 @@ def profile_patient(
         status_counts=dict(statuses),
         review_required=not pairs or statuses["match"] != len(pairs),
     )
+    if joint_hla:
+        from .hla_joint import joint_hla as type_joint
+
+        result["joint_hla"] = type_joint(result, runs, root, reference_filename, genomic_hla_fasta, coding_hla_fasta)
+    return result

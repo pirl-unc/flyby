@@ -3,8 +3,10 @@
 Use `flyby patient` to check that a collection of indexed BAM or CRAM files is
 consistent with a shared genetic source. A single manifest can describe
 several normals, lesions, assays and visits. The command compares each pair
-directly. It never pools readings, assigns a new patient ID, selects a normal,
-or calls HLA. The existing single-specimen commands run independently.
+directly. By default, the report covers identity checks only. Add
+[`--joint-hla`](joint-hla.md) to compare provisional class I calls after all
+pairs match. This includes sensitive HLA names in the output. The existing
+single-specimen commands run independently.
 
 ## Run a comparison
 

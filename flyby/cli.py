@@ -218,6 +218,11 @@ def build_parser() -> argparse.ArgumentParser:
     rank.add_argument("--calibration", help="Matched short-read WES reliability table.")
     rank.add_argument("-o", "--output", help="Write ranking JSON here (default stdout).")
     patient = sub.add_parser("patient", help="Check genetic agreement across a patient manifest.")
+    patient.add_argument(
+        "--joint-hla", action="store_true", help="Compare class I alternatives only after identity QC."
+    )
+    patient.add_argument("--genomic-hla-fasta", help="Optional genomic HLA FASTA for patient DNA.")
+    patient.add_argument("--coding-hla-fasta", help="Optional coding HLA FASTA for patient RNA.")
     patient.add_argument("--manifest", required=True, help="Patient YAML with visits, specimens and runs.")
     patient.add_argument("--sites-vcf", required=True, help="Build-matched marker VCF with INFO/AF.")
     patient.add_argument("--max-sites", type=int, default=1000, help="Maximum number of markers (default 1000).")

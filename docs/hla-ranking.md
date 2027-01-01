@@ -107,3 +107,33 @@ were optimistic and the strata did not reliably separate errors. There
 is no validated high-confidence threshold. Seventeen of 20 evaluation
 donors were from the CHB/JPT group. Larger and more diverse independent
 cohorts are needed before using confidence to automate decisions.
+
+## HLA-B using alternative word lengths
+
+In 0.2.27 we evaluated shorter exact matches to recover evidence near
+mismatches and longer matches to disambiguate similar alleles. On the
+49 development exomes, 15-base matches corrected one HLA-B call and lost
+another. The 31-base arm made no net gain either. Each arm was exact at
+41/49. A conditional check restricted changes to paired sets tied on
+21-base aggregate support. It required each set in both top-ten lists
+and a unique 15-base winner with greater fragment support and evidence
+score. It improved one development result without a regression.
+
+We froze the rule before an additional [60 exomes from 11 study groups](../benchmarks/hla_b.tsv).
+This test includes only HLA-B. The comparison uses exact unordered
+two-field sets and independently resolved labels as above.
+
+| Word length | Exact | Expected set in top five | Gained vs 21 | Lost vs 21 |
+|---|---:|---:|---:|---:|
+| 21 bases | 48/60 | 54/60 | 0 | 0 |
+| 15 bases | 48/60 | 54/60 | 0 | 0 |
+| 31 bases | 48/60 | 54/60 | 1 | 1 |
+| Conditional | 48/60 | 54/60 | 0 | 0 |
+
+All four approaches recovered 101/113 expected names with 111 called.
+The conditional rule changed no results. There was one tied locus per
+arm. Six of the 12 incorrect standard calls had an exact set among the
+first five alternatives. Changing the word length alone did not improve
+accuracy on this cohort, so the production scorer retains 21 bases.
+The [reproduction instructions](../benchmarks/README.md#independent-hla-b-word-length-test)
+keep this comparison separate from patient inference.

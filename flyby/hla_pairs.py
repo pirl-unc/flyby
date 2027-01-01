@@ -134,7 +134,7 @@ def _shortlist(
     fit = np.array([weight[x].sum() for x in indices])
     single = fit - 2 * cost + 2 * credit
     rest = weight.copy()
-    rest[indices[int(single.argmax())]] = 0
+    rest[indices[int(np.argmax(single))]] = 0
     extra = np.array([rest[x].sum() for x in indices])
     keep = np.zeros(len(indices), dtype=bool)
     for rank in (single, extra - cost + credit, hits - cost + credit, fit - cost):

@@ -30,7 +30,7 @@ def measure(label, fn, repeats, *, work=None):
     return result
 
 
-def blind(reads, refs, repeats):
+def blind(reads, refs, repeats, *, rna=False):
     rows = []
 
     def timed(fn):
@@ -45,7 +45,7 @@ def blind(reads, refs, repeats):
     def infer():
         rows.append(Counter())
         start = time.perf_counter()
-        candidates = flyby.infer_hla_candidates(reads, refs)
+        candidates = flyby.infer_hla_candidates(reads, refs, rna=rna)
         rows[-1]["scoring_and_setup"] = time.perf_counter() - start - sum(rows[-1].values())
         return candidates
 
@@ -64,6 +64,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bam")
     parser.add_argument("fasta")
+    parser.add_argument("--rna", action="store_true", help="Use the RNA scorer with a coding reference")
     parser.add_argument("--gene", default="HLA-B")
     parser.add_argument("--build", choices=["GRCh37", "GRCh38"], default="GRCh38")
     parser.add_argument("--reference", help="FASTA for CRAM decoding")
@@ -87,7 +88,7 @@ def main():
         parser.error("no matching reference or reads")
     work = len(reads), sum(map(len, reads))
     print(f"reads={work[0]} bases={work[1]} references={len(refs)}")
-    matched = blind(reads, refs, args.repeats)
+    matched = blind(reads, refs, args.repeats, rna=args.rna)
     print("provisional candidates", sorted(matched))
     if args.alleles:
         names = {normalize_allele(a)[0] for a in args.alleles}

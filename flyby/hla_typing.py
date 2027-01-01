@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
-from itertools import chain, product
+from itertools import chain, combinations, product
 from pathlib import Path
 
 import numpy as np
@@ -116,9 +116,26 @@ def _wanted(full: str, family: str, requested: Mapping[str, set[str]]) -> bool:
 
 
 def _best_pair(
-    matches: dict[int, list[str]], missing: dict[int, int], spans: list[str], references: Mapping[str, str]
+    matches: dict[int, list[str]],
+    missing: dict[int, int],
+    spans: list[str],
+    references: Mapping[str, str],
+    *,
+    pair_gain: int = 0,
 ) -> dict[str, str]:
     """Score full sequences, then return each resolved two-field name and a winning template."""
+    # The same coding sequence can occur under several expression suffixes.
+    # In that case only a common two-field name is identifiable.
+    for mask, names in matches.items():
+        if len(names) < 2:
+            continue
+        base = next((n for n in names if n == n.rstrip("NLSCAQ")), None)
+        if base is not None and all(
+            normalize_allele(n)[0].rstrip("NLSCAQ") == normalize_allele(base)[0]
+            and references[n] == references[base]
+            for n in names
+        ):
+            matches[mask] = [base]
     family = {a: normalize_allele(a)[0] for names in matches.values() for a in names}
     families = {m: {family[a] for a in names} for m, names in matches.items()}
     ranked = sorted(matches, key=int.bit_count, reverse=True)
@@ -129,6 +146,7 @@ def _best_pair(
     # completeness only as a tie breaker when coverage is sparse.
     extensive = bool(ranked and ranked[0].bit_count() > 500)
     cost = {m: missing[m] - floor if extensive else 0 for m in ranked}
+    single = max((m.bit_count() - cost[m] for m in ranked), default=0)
     best = (0, 0)
     consensus: dict[str, str] = {}
     ties: list[tuple[str, ...]] = []
@@ -172,14 +190,17 @@ def _best_pair(
         if size * 2 < best[0]:
             break
         consider((size - cost[a], size if extensive else -missing[a]), a)
+        minimum = pair_gain or max(3, round(size * 0.02))
         for j in range(i + 1, len(ranked)):
             b = ranked[j]
             if size + b.bit_count() < best[0]:
                 break
             combined = (a | b).bit_count()
-            if combined < best[0] or combined - size < max(3, round(size * 0.02)):
+            if combined < best[0] or combined - size < minimum:
                 continue
-            consider((combined - (cost[a] + cost[b]) // 2, combined if extensive else -missing[a] - missing[b]), a, b)
+            score = combined - (cost[a] + cost[b]) // 2
+            if score >= single + pair_gain:
+                consider((score, combined if extensive else -missing[a] - missing[b]), a, b)
     if not spans or not 1 < len(ties) <= limit:
         return consensus
     # A read spanning two polymorphisms may resolve two otherwise equivalent
@@ -241,14 +262,100 @@ def _observations(sequences: Iterable[str], relevant: set[int], k: int) -> tuple
     return observed, spans
 
 
+def _rna_pair(
+    alleles: list[str],
+    indices: tuple[np.ndarray, ...],
+    depths: np.ndarray,
+    scale: float,
+    min_reads: int,
+    spans: list[str],
+    references: Mapping[str, str],
+) -> dict[str, str] | None:
+    """Depth-weighted diploid search for well-covered class I transcripts.
+
+    Return None to retain the sparse-data scorer. An empty result means
+    the weighted search itself was ambiguous.
+    """
+    lengths = np.array([len(row) for row in indices])
+    typical = int(np.median(lengths))
+    if typical < 500 or scale < 30:
+        return None
+    # Downweight weak recurrent errors without discarding whole regions of
+    # uneven RNA coverage. Quantize to eighths for exact integer pair scores.
+    solid = depths >= max(min_reads, 0.005 * scale)
+    weights = np.maximum(1, np.rint(8 * np.sqrt(np.minimum(depths[solid] / scale, 1)))).astype(int)
+    hits = np.array([np.count_nonzero(solid[row]) for row in indices])
+    best = int(hits.max())
+    if best < 0.75 * typical:
+        return None
+
+    # A bit represents one eighth of a word. Union counts a word just once,
+    # even when both transcripts explain it. Compare lengths to the typical
+    # transcript so an exceptional insertion cannot redefine completeness.
+    positions = np.cumsum(solid, dtype=np.int32) - 1
+    bits = np.zeros(len(weights), dtype=bool)
+    matches: dict[int, list[str]] = defaultdict(list)
+    missing: dict[int, int] = {}
+    families = {a: normalize_allele(a)[0] for a in alleles}
+    variants: dict[str, set[str]] = defaultdict(set)
+    for i, allele in enumerate(alleles):
+        variants[families[allele]].add(references[allele].upper())
+        if hits[i] < 0.85 * best:
+            continue
+        row = indices[i]
+        bits.fill(False)
+        bits[positions[row[solid[row]]]] = True
+        mask = int.from_bytes(np.packbits(np.repeat(bits, weights)).tobytes(), "little")
+        absent = max(typical, int(lengths[i])) - int(hits[i])
+        penalty = 4 * absent + 8 * max(0, int(lengths[i]) - typical)
+        if mask not in missing or penalty < missing[mask]:
+            matches[mask] = []
+            missing[mask] = penalty
+        if penalty == missing[mask]:
+            matches[mask].append(allele)
+
+    # Short reads often miss the transcript ends. When one or two nearly
+    # complete templates already explain the signal to within half a 21-mer
+    # substitution, score those explanations without any family preference.
+    min_gain = 10 * 8
+    target = int(weights.sum()) - min_gain
+    complete = {m: matches[m] for m in matches if missing[m] <= min_gain}
+    if any(m.bit_count() >= target for m in complete) or any(
+        (a | b).bit_count() >= target for a, b in combinations(complete, 2)
+    ):
+        return _best_pair(complete, {m: 2 * missing[m] for m in complete}, spans, references, pair_gain=min_gain)
+
+    # Reference diversity is a bounded preference, not a population frequency.
+    # Give identical evidence masks one score, never resolve a tie by family size.
+    credit = {name: min(24, round(4 * np.log2(len(seqs)))) for name, seqs in variants.items()}
+    # _best_pair averages per-template costs. Double them here to charge
+    # both members, including two copies in the one-template comparison.
+    cost = {m: 2 * (missing[m] - 8 * max(credit[families[a]] for a in names)) for m, names in matches.items()}
+    # Retain good single candidates, complete templates and complementary
+    # partners even if the latter have weak expression. Include boundary ties.
+    scores = {m: m.bit_count() - cost[m] for m in matches}
+    lead = max(scores, key=scores.__getitem__)
+    extra = {m: 2 * (m & ~lead).bit_count() - cost[m] for m in matches}
+    keep: set[int] = set()
+    for criterion in (scores, extra, {m: -cost[m] for m in matches}):
+        cutoff = sorted(criterion.values(), reverse=True)[min(127, len(criterion) - 1)]
+        keep.update(m for m, score in criterion.items() if score >= cutoff)
+    # Ten effective words must be gained over each partner and the best
+    # penalized singleton. No second call merely for a better prior.
+    finalists = {m: names for m, names in matches.items() if m in keep}
+    return _best_pair(finalists, cost, spans, references, pair_gain=min_gain)
+
+
 def infer_hla_candidates(
-    sequences: Iterable[str], references: Mapping[str, str], *, min_reads: int = 3, k: int = 21
+    sequences: Iterable[str], references: Mapping[str, str], *, min_reads: int = 3, k: int = 21, rna: bool = False
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
     Return two-field names with the supported reference sequences. Ties at
     higher resolution retain the shared name and one best-scoring template.
-    One match never establishes homozygosity.
+    For a single class I coding panel, pass rna=True to enable depth-weighted
+    scoring of well-covered RNA at the default word length. One match never
+    establishes homozygosity.
     """
     if min_reads < 1 or not 1 <= k <= 31:
         raise ValueError("Expected positive min_reads and k in [1, 31]")
@@ -275,7 +382,15 @@ def infer_hla_candidates(
         if not depths:
             continue
         # At high coverage, recurrent errors also clear a fixed read floor.
-        threshold = max(min_reads, 0.10 * float(np.quantile(depths, 0.95)))
+        scale = float(np.quantile(depths, 0.95))
+        if rna and gene in CLASS_I and len(grouped) == 1 and k == 21:
+            pair = _rna_pair(
+                alleles, indices, np.array([observed[w] for w in words]), scale, min_reads, spans, references
+            )
+            if pair is not None:
+                chosen.update((name, references[a]) for name, a in sorted(pair.items()))
+                continue
+        threshold = max(min_reads, 0.10 * scale)
         solid = {w for w in locus if observed[w] >= threshold}
         full_length = max(len(references[a]) for a in alleles)
         if len(solid) < 3:
@@ -303,18 +418,6 @@ def infer_hla_candidates(
                 missing[mask] = absent
             if absent == missing[mask]:
                 matches[mask].append(allele)
-        # The same coding sequence can occur under several expression suffixes.
-        # In that case only a common two-field name is identifiable.
-        for mask, names in matches.items():
-            if len(names) < 2:
-                continue
-            base = next((n for n in names if n == n.rstrip("NLSCAQ")), None)
-            if base is not None and all(
-                normalize_allele(n)[0].rstrip("NLSCAQ") == normalize_allele(base)[0]
-                and references[n] == references[base]
-                for n in names
-            ):
-                matches[mask] = [base]
         if matches:
             # With essentially complete coverage, require credible sequence
             # support before evaluating diploid combinations.
@@ -401,7 +504,7 @@ def hla_from_alignments(
                 first = next(seqs, None)
                 if first is None or not choices:
                     continue
-                inferred = infer_hla_candidates(chain((first,), seqs), choices, min_reads=min_reads)
+                inferred = infer_hla_candidates(chain((first,), seqs), choices, min_reads=min_reads, rna=label == "rna")
                 if inferred:
                     selected.update(inferred)
                     templates[genomic].update(inferred)

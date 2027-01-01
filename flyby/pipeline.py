@@ -780,6 +780,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             alleles,
             src.allele_sequences,
             fasta=src.hla_fasta,
+            wes=cfg.assay == "wes",
             min_reads=cfg.hla_min_reads,
             include_class_ii=cfg.include_class_ii,
             genome_build=src.genome_build,

@@ -220,8 +220,9 @@ python benchmarks/hla.py out/assays/NA11995-rna.bam out/assays/hla_nuc.fasta --r
 
 Use a checkout with the BAM extra. Prepare the 12 existing matched donors via the
 previous instructions, or run the following commands for WES alone. These use
-primary reads in the same indexed intervals, with mates handled independently.
-This controls which reads are available. Whole-file benchmarks with each tool's
+primary reads in the same indexed intervals. FASTQ extraction separates mates.
+Flyby 0.2.24 uses pairing information in exome BAMs. See the
+[comparison and pairing experiment](../docs/hla-wes.md) for the effect. Whole-file benchmarks with each tool's
 native extraction and paired ends are a separate experiment.
 
 ```sh

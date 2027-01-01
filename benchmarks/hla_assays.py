@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import inspect
 import statistics
 import subprocess
 import tempfile
@@ -119,8 +120,15 @@ def main():
         validate(path, row)
         rna = assay == "rna"
         t = time.perf_counter()
+        options = {"wes": row["assay"] == "wes"} if "wes" in inspect.signature(hla_from_alignments).parameters else {}
         _, calls, warnings, _ = hla_from_alignments(
-            {"rna" if rna else "normal": path}, (), None, fasta=panels[rna], genome_build=row["build"], backend="numpy"
+            {"rna" if rna else "normal": path},
+            (),
+            None,
+            fasta=panels[rna],
+            genome_build=row["build"],
+            backend="numpy",
+            **options,
         )
         elapsed = time.perf_counter() - t
         if any("reference unavailable" in w for w in warnings):

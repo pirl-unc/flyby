@@ -132,3 +132,76 @@ def test_capture_samples_genomic_sequence_and_preserves_seed():
     read = capture(genomic, coding, random.Random(1), 0)
     assert 1200 <= len(read) <= 2200 and (read in genomic or reverse(read) in genomic)
     assert read == capture(genomic, coding, random.Random(1), 0)
+
+
+def test_capture_shortlist_preserves_stronger_hits_and_omits_the_whole_large_tie():
+    # A residual ranking ties on all entries. Other rankings still
+    # distinguish a fully covered top group.
+    rows = tuple(np.arange(100 if i < 100 else 50) for i in range(900))
+    sizes = np.array([len(row) for row in rows])
+    zero = np.zeros(len(rows))
+    args = rows, sizes, sizes, np.ones(100), zero, zero
+    assert len(_shortlist(*args)) == 900
+    np.testing.assert_array_equal(_shortlist(*args, wes=True), np.arange(100))
+    # If no criterion is informative the ordinary sparse fallback is required.
+    assert len(_shortlist(rows, zero, sizes, np.zeros(100), zero, zero, wes=True)) == 900
+
+
+def test_wes_exon_bias_requires_reciprocal_support_and_new_sequence():
+    rng = random.Random(100)
+    seq = "".join(rng.choices("ACGT", k=3100))
+    alt = seq[:950] + "".join(rng.choices("ACGT", k=110)) + seq[1060:]
+    panel = {"HLA-B*07:02": seq, "HLA-B*08:01": alt}
+    # Almost all fragments cover the same sequence in both alleles.
+    shared = [seq[:850]] * 500
+    reads = [*shared, *([seq[910:1100]] * 40)]
+    weak = [*reads, *([alt[910:1100]] * 4)]
+    supported = [*reads, *([alt[910:1100]] * 40)]
+    assert set(infer_hla_candidates(weak, panel, wes=True)) == {"HLA-B*07:02"}
+    assert not infer_hla_candidates(supported, panel, genomic=True)  # Tied singletons.
+    assert infer_hla_candidates(supported, panel, wes=True) == panel
+    with pytest.raises(ValueError):
+        infer_hla_candidates(reads, panel, wes=True, rna=True)
+
+
+def test_mate_linkage_checks_group_ends_position_and_preserves_orphans(tmp_path, monkeypatch):
+    pysam = pytest.importorskip("pysam")
+    path = tmp_path / "paired.bam"
+    header = {"SQ": [{"SN": "6", "LN": 800}], "RG": [{"ID": "a"}, {"ID": "b"}]}
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for flag, pos, mate, rg, seq in [
+            (65, 10, 200, "a", "A"),
+            (65, 10, 200, "b", "T"),
+            (129, 20, 10, "a", "C"),
+            (129, 200, 10, "a", "G"),
+            (129 | 1024, 200, 10, "b", "C"),
+            (65, 200, 10, "b", "G"),
+        ]:
+            record = pysam.AlignedSegment()
+            record.query_name = "same"
+            record.flag = flag
+            record.reference_id = record.next_reference_id = 0
+            record.reference_start = pos
+            record.next_reference_start = mate
+            record.cigarstring = "30M"
+            record.query_sequence = seq * 30
+            record.set_tag("RG", rg)
+            out.write(record)
+    pysam.index(str(path))
+    args = path, "chr6:1-350"
+    assert len(list(iter_bam_region_sequences(*args))) == 5
+    expected = Counter(["A" * 30 + "N" + "G" * 30, "T" * 30, "C" * 30, "G" * 30])
+    assert Counter(iter_bam_region_sequences(*args, link_mates=True)) == expected
+
+    def no_pysam(*args, **kwargs):
+        raise ImportError
+
+    monkeypatch.setattr("flyby.hla.alignment", no_pysam)
+
+    def view(cmd, **kwargs):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(stdout=pysam.view(*cmd[2:]))
+
+    monkeypatch.setattr("flyby.hla.subprocess.run", view)
+    assert Counter(iter_bam_region_sequences(*args, link_mates=True)) == expected

@@ -1,0 +1,251 @@
+"""Read compatibility and diploid scoring for blind, single-locus class I typing."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
+
+import numpy as np
+
+from .hla import _word_windows, normalize_allele
+
+
+def _batch_hits(batch: list[str], lookup: dict[int, int]) -> Iterable[list[int]]:
+    """Encode once per batch. The N separators invalidate boundary words."""
+    words, valid = _word_windows("N".join(batch), 21)
+    ends = np.cumsum([len(seq) + 1 for seq in batch])
+    bounds = np.searchsorted(np.flatnonzero(valid), ends)
+    codes = words[valid].tolist()
+    left = 0
+    for right in bounds:
+        # Retain physical order when removing repeats, choosing the same
+        # orientation for a read and its reverse complement.
+        hits = [lookup[w] for w in codes[left:right] if w in lookup]
+        yield list(dict.fromkeys(min(hits, hits[::-1])))
+        left = right
+
+
+def read_evidence(sequences: Iterable[str], words: np.ndarray) -> tuple[np.ndarray, Counter[bytes], list[str]]:
+    """Count a word once per read and retain linkage for the pair search."""
+    lookup = {w: i for i, w in enumerate(words.tolist())}
+    depth = np.zeros(len(words), dtype=np.int64)
+    signatures: Counter[bytes] = Counter()
+    spans: list[str] = []
+    repeats: Counter[str] = Counter()
+    pending: list[str] = []
+
+    def flush() -> None:
+        eligible: set[str] = set()
+        for seq, hits in zip(repeats, _batch_hits(list(repeats), lookup), strict=True):
+            if not hits:
+                continue
+            count = repeats[seq]
+            row = np.asarray(hits, dtype=np.int32)
+            depth[row] += count
+            if len(row) >= 5:
+                signatures[row.tobytes()] += count
+            if pending and len(row) >= 3:
+                eligible.add(seq)
+        # Preserve order and multiplicity for the sparse fallback's original
+        # spanning-read tie breaker, even when a batch has duplicate reads.
+        for seq in pending:
+            if len(spans) >= 4096:
+                break
+            if seq in eligible:
+                for j in range(0, len(seq) - 74, 75):
+                    spans.append(seq[j : j + 75].upper())
+                    if len(spans) == 4096:
+                        break
+        pending.clear()
+        repeats.clear()
+
+    bases = 0
+    for seq in sequences:
+        if seq not in repeats:
+            bases += len(seq)
+        repeats[seq] += 1
+        if len(spans) < 4096 and len(seq) >= 75:
+            pending.append(seq)
+        if len(pending) >= 8192 or bases >= 512_000 or len(repeats) >= 8192:
+            flush()
+            bases = 0
+    if repeats:
+        flush()
+    return depth, signatures, spans
+
+
+def _compatibility(
+    signatures: Counter[bytes], matrix: np.ndarray, positive: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Intersect template bitsets within each read, grouping equal results.
+
+    In long, noisy reads a single error can contradict an otherwise good
+    assignment. If the full intersection fails, divide one vote between
+    local windows. A single molecule cannot cast multiple full votes.
+    """
+    packed = np.packbits(matrix.T, axis=1, bitorder="little")
+    carriers = {w: int.from_bytes(bits, "little") for w, bits in zip(positive.tolist(), packed, strict=True)}
+    classes: dict[int, float] = defaultdict(float)
+    for signature, count in signatures.items():
+        bits = [carriers[w] for w in np.frombuffer(signature, np.int32).tolist() if w in carriers]
+        if len(bits) < 5:
+            continue
+        mask = bits[0]
+        for x in bits[1:]:
+            mask &= x
+            if not mask:
+                break
+        if mask:
+            classes[mask] += count
+        elif len(bits) > 160:
+            for start in range(0, len(bits), 160):
+                block = bits[start : start + 160]
+                if len(block) < 5:
+                    continue
+                mask = block[0]
+                for x in block[1:]:
+                    mask &= x
+                if mask:
+                    classes[mask] += count * len(block) / len(bits)
+    # Sum in a stable order independent of the order of distinct reads.
+    masks = sorted(classes)
+    data = b"".join(m.to_bytes(packed.shape[1], "little") for m in masks)
+    rows = np.frombuffer(data, dtype=np.uint8).reshape(len(masks), packed.shape[1])
+    matches = np.unpackbits(rows, axis=1, count=len(matrix), bitorder="little")
+    return matches.T.astype(np.float64), np.array([classes[m] for m in masks])
+
+
+def _union(matrix: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Joint support for each pair, and its gain over its stronger member."""
+    support = matrix @ weights
+    shared = (matrix * weights) @ matrix.T
+    return support[:, None] + support[None, :] - shared, np.minimum(support[:, None], support[None, :]) - shared
+
+
+def _shortlist(
+    indices: tuple[np.ndarray, ...],
+    hits: np.ndarray,
+    sizes: np.ndarray,
+    weight: np.ndarray,
+    cost: np.ndarray,
+    credit: np.ndarray,
+) -> np.ndarray:
+    """Keep strong single hits and partners explaining the lead's residual evidence."""
+    fit = np.array([weight[x].sum() for x in indices])
+    single = fit - 2 * cost + 2 * credit
+    rest = weight.copy()
+    rest[indices[int(np.argmax(single))]] = 0
+    extra = np.array([rest[x].sum() for x in indices])
+    keep = np.zeros(len(indices), dtype=bool)
+    for rank in (single, extra - cost + credit, hits - cost + credit, fit - cost):
+        bound = min(96, len(rank))
+        keep |= rank >= np.partition(rank, -bound)[-bound]
+    # A shorter record can have every word supported and still rank
+    # behind thousands of records sharing extra flanking sequence.
+    # Reserve places for fractional coverage and residual evidence with
+    # no family preference. Skip a criterion only if it is uninformative.
+    for rank in (hits / np.maximum(1, sizes), extra - cost):
+        bound = min(48, len(rank))
+        offer = rank >= np.partition(rank, -bound)[-bound]
+        if np.count_nonzero(offer) <= 192:
+            keep |= offer
+    return np.flatnonzero(keep)
+
+
+def read_pair(
+    alleles: list[str],
+    indices: tuple[np.ndarray, ...],
+    depth: np.ndarray,
+    scale: float,
+    min_reads: int,
+    signatures: Counter[bytes],
+    references: Mapping[str, str],
+    *,
+    rna: bool,
+) -> dict[str, str] | None:
+    """Rank one or two templates. None requests the original sparse-data path."""
+    sizes = np.array([len(x) for x in indices])
+    typical = float(np.median(sizes))
+    if typical < (500 if rna else 1500) or scale < (30 if rna else 5):
+        return None
+    solid = depth >= max(min_reads, 0.005 * scale)
+    hits = np.array([np.count_nonzero(solid[x]) for x in indices])
+    if hits.max() < typical * (0.75 if rna else 0.25):
+        return None
+    weight = np.sqrt(np.minimum(1, depth / scale)) * solid
+    # Identical sequences with and without an expression suffix are
+    # distinguishable only to the unsuffixed two-field name.
+    families_by_sequence = {(normalize_allele(a)[0], references[a]) for a in alleles}
+    labels = []
+    for a in alleles:
+        family = normalize_allele(a)[0]
+        base = family.rstrip("NLSCAQ")
+        labels.append(base if (base, references[a]) in families_by_sequence else family)
+    names = np.array(labels)
+    templates: dict[str, set[str]] = defaultdict(set)
+    for allele, family in zip(alleles, names, strict=True):
+        templates[family].add(references[allele].upper())
+    diversity = np.log2([len(templates[f]) for f in names]).clip(max=6)
+    # Give identical sequences the same preference before shortlisting,
+    # including when they have different reporting names.
+    credits: dict[str, float] = {}
+    for a, value in zip(alleles, diversity, strict=True):
+        seq = references[a].upper()
+        credits[seq] = max(credits.get(seq, 0.0), value)
+    diversity = np.array([credits[references[a].upper()] for a in alleles])
+    # Genomic entries have different flanks and capture footprints. Only
+    # compare completeness to a typical length for spliced coding sequences.
+    cost = np.zeros(len(indices))
+    if rna:
+        cost = 0.5 * (np.maximum(sizes, typical) - hits) + np.maximum(0, sizes - typical)
+    keep = _shortlist(indices, hits, sizes, weight, cost, diversity * (4 if rna else 9))
+    # A large boundary tie gives an uninformative shortlist. Fall back
+    # to the compact bitset scorer instead of building an unbounded matrix.
+    if len(keep) > 768:
+        return None
+    positive = np.flatnonzero(solid)
+    ids = np.cumsum(solid, dtype=np.int32) - 1
+    matrix = np.zeros((len(keep), len(positive)), np.uint8)
+    for row, i in zip(matrix, keep, strict=True):
+        x = indices[i]
+        row[ids[x[solid[x]]]] = 1
+    compatible, counts = _compatibility(signatures, matrix, positive)
+    if not len(counts):
+        return None
+    reads, read_gain = _union(compatible, counts)
+    norm = reads.diagonal().max()
+    if norm < min_reads:
+        return None
+    words, word_gain = _union(matrix.astype(float), weight[positive])
+    # If the data already identify one or two nearly complete templates,
+    # turn off the preference for well-represented families.
+    complete = (np.maximum(typical, sizes[keep]) - hits[keep]) <= 20
+    clean = bool(np.any(words[complete][:, complete] >= weight.sum() - 10))
+    adjust = -cost[keep] / typical
+    if not clean:
+        adjust += diversity[keep] * (0.008 if rna else 0.004)
+    score = reads / norm + 0.5 * words / typical + adjust[:, None] + adjust[None, :]
+    families = names[keep]
+    # A weak partner is credible in RNA. Require more support for a
+    # second genomic haplotype, especially with few independent differences.
+    fraction = 0.02 if rna or clean else 0.10
+    # Compare to the best single explanation too. Comparing only with
+    # either member can promote a pair of inferior partial templates.
+    valid = (families[:, None] != families[None, :]) & (word_gain >= 8)
+    valid &= reads >= norm + max(min_reads, fraction * norm) - 1e-8
+    # For close RNA relatives, require independent read support or
+    # reciprocal evidence spanning the differing sequence.
+    valid &= (word_gain >= 100) | (read_gain >= 0.10 * norm) | clean
+    valid &= score >= score.diagonal().max() + 0.02
+    np.fill_diagonal(valid, True)
+    score[~valid] = -np.inf
+    left, right = np.nonzero(score >= score.max() - 1e-8)
+    shared = {families[left[0]], families[right[0]]}
+    for i, j in zip(left, right, strict=True):
+        shared.intersection_update((families[i], families[j]))
+    result = {}
+    for i in (left[0], right[0]):
+        family = str(families[i])
+        if family in shared:
+            result[family] = alleles[keep[i]]
+    return result

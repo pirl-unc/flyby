@@ -168,3 +168,50 @@ The short-read timing example needs the development inputs. Use
 `--backend parakeet:mps` on a supported Mac to time the Metal path. Add
 `--reference` for CRAM. The benchmark checks each assignment including
 unassigned reads against the Python counter outside the timed loop.
+
+## Matched WES, WGS and RNA
+
+See the [assay report](../docs/hla-assays.md) for cohort selection, truth
+sources, caveats and timings. The [manifest](hla_assays.tsv) fixes the
+same 12 donors across the three assays, plus four libraries
+from one HG002 donor. You need the BAM extra, samtools with HTTPS support
+and the indexed GRCh38 full analysis set plus decoy HLA FASTA used in the
+1000 Genomes high coverage CRAMs. Set `REF` to that FASTA. Preparation
+uses indexed requests and requires the expected mapped counts. Use a new
+output directory if previous local slices came from another source.
+
+```sh
+export PYTHONPATH="$PWD"
+export OMP_NUM_THREADS=4 PARAKEET_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4
+python benchmarks/hla_assays.py out/assays --prepare --reference "$REF"
+python benchmarks/hla_assays.py out/assays
+```
+
+Evaluation runs offline. To measure the old version with the same scripts
+and input files, run these commands from the 0.2.22 checkout. The first
+line of output should identify Flyby 0.2.21.
+
+```sh
+mkdir -p out/assays/baseline
+git archive v0.2.21 flyby | tar xf - -C out/assays/baseline
+PYTHONPATH="$PWD/out/assays/baseline:$PWD" python benchmarks/hla_assays.py out/assays
+```
+
+To run the **simulated** long-read capture challenge, use the common-only
+FASTA from the [RNA preparation](#independent-rna-typing) with the same
+IPD release. Only the simulation uses the catalog to choose template pairs.
+Both callers always receive the full genomic panel.
+
+```sh
+cp out/geuvadis/common.fa out/assays/common.fa
+python benchmarks/hla_capture.py out/assays --seed 1741 --pairs 6
+PYTHONPATH="$PWD/out/assays/baseline:$PWD" python benchmarks/hla_capture.py out/assays --seed 1741 --pairs 6
+```
+
+For one DNA locus, use a genomic FASTA and `--genomic`. For RNA, use a
+coding FASTA and `--rna`. The two flags are mutually exclusive.
+
+```sh
+python benchmarks/hla.py out/assays/HG002-hifi.bam out/assays/hla_gen.fasta --genomic
+python benchmarks/hla.py out/assays/NA11995-rna.bam out/assays/hla_nuc.fasta --rna --build GRCh37
+```

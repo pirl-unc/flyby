@@ -39,17 +39,24 @@ Screens retain preliminary CN, patient, sample, build, typed alleles, measured a
 - `--cells`, `--cell-layer`, `--cluster-col`, `--cell-evidence`, `--tumor-cluster` and `--reference-cluster` describe the matrix and comparisons. `--cell-bam` supplies known-site evidence. `--cell-reference` enables mismatch discovery. Use `--cell-targets` to limit discovery to BED regions, and `--cell-min-alt`, `--cell-min-vaf` or `--no-deduplicate-umis` to change support rules.
 - `--reads`, `--read-limit`, `--contaminant-fasta` and repeatable `--nonhuman-contig CONTIG=NAME` control QC. `--backend numpy` uses the reference implementation. The default auto mode selects a working Parakeet backend where available. A requested Metal backend uses NumPy for double-precision clonality and records a warning.
 
-## Blind HLA typing from RNA
+## Blind HLA typing from DNA and RNA
 
-Starting in 0.2.21, Flyby weights evidence by read depth when it searches
-a well-covered HLA-A, B or C locus in bulk RNA. For the Python sequence
-interface, use `infer_hla_candidates(reads, locus_references, rna=True)`
-with one locus and its coding sequences. The default sequence interface,
-DNA, cell-only discovery, class II, sparse coverage and nondefault word
-lengths keep the original scorer. Supplied genotypes bypass discovery.
-Read the [donor benchmark and limitations](hla-benchmark.md) before
-interpreting any provisional match. A singleton cannot establish
-homozygosity or allele loss.
+When HLA typing is absent, Flyby 0.2.22 uses read linkage and depth to
+search one class I locus at a time. It uses genomic templates for WES and
+WGS and spliced templates for bulk RNA. The same search accepts short and
+long reads. It uses the sequence of primary reads on locus-specific HLA
+contigs as well as reads in the genome interval. The contig name is never
+a genotype call. When several assays are supplied, Flyby still searches
+normal DNA, tumor DNA, RNA and then cells in order for unresolved loci.
+It does not vote across assays.
+
+For the Python sequence interface, pass one locus and use
+`infer_hla_candidates(reads, references, genomic=True)` for genomic
+templates or `rna=True` for coding sequences. The default direct interface,
+cell-only discovery, class II, sparse coverage and nondefault word lengths
+retain their previous scoring paths. Supplied genotypes bypass discovery.
+Read the [accuracy results and limitations](hla-assays.md) before using a
+provisional match. A singleton cannot establish homozygosity or allele loss.
 
 ## RNA references
 

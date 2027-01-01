@@ -1,4 +1,7 @@
-# Blind HLA typing on independent RNA samples
+# Blind HLA typing on independent RNA samples in 0.2.21
+
+For current results, see the [0.2.22 matched DNA and RNA benchmark](hla-assays.md).
+The 24 evaluation donors below later became a regression cohort.
 
 **Use independently supplied genotypes for allele-level analysis.** In
 0.2.21 blind RNA typing recovered 106 of 132 expected two-field alleles

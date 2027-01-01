@@ -30,7 +30,7 @@ def measure(label, fn, repeats, *, work=None):
     return result
 
 
-def blind(reads, refs, repeats, *, rna=False):
+def blind(reads, refs, repeats, *, rna=False, genomic=False):
     rows = []
 
     def timed(fn):
@@ -45,7 +45,7 @@ def blind(reads, refs, repeats, *, rna=False):
     def infer():
         rows.append(Counter())
         start = time.perf_counter()
-        candidates = flyby.infer_hla_candidates(reads, refs, rna=rna)
+        candidates = flyby.infer_hla_candidates(reads, refs, rna=rna, genomic=genomic)
         rows[-1]["scoring_and_setup"] = time.perf_counter() - start - sum(rows[-1].values())
         return candidates
 
@@ -53,6 +53,7 @@ def blind(reads, refs, repeats, *, rna=False):
         hla_typing,
         _reference_words=timed(hla_typing._reference_words),
         _observations=timed(hla_typing._observations),
+        read_evidence=timed(hla_typing.read_evidence),
     ):
         result = measure("blind typing", infer, repeats)
     for key, elapsed in rows[0].items():
@@ -64,7 +65,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bam")
     parser.add_argument("fasta")
-    parser.add_argument("--rna", action="store_true", help="Use the RNA scorer with a coding reference")
+    assay = parser.add_mutually_exclusive_group()
+    assay.add_argument("--genomic", action="store_true", help="Use a genomic reference for DNA")
+    assay.add_argument("--rna", action="store_true", help="Use the RNA scorer with a coding reference")
     parser.add_argument("--gene", default="HLA-B")
     parser.add_argument("--build", choices=["GRCh37", "GRCh38"], default="GRCh38")
     parser.add_argument("--reference", help="FASTA for CRAM decoding")
@@ -81,14 +84,16 @@ def main():
     refs = {a: s for a, s in panel.items() if a.startswith(args.gene + "*")}
 
     def stream():
-        return iter_bam_region_sequences(args.bam, hla_region(args.gene, args.build), reference_filename=args.reference)
+        return iter_bam_region_sequences(
+            args.bam, hla_region(args.gene, args.build), reference_filename=args.reference, gene=args.gene
+        )
 
     reads = measure("read extraction", lambda: list(stream()), args.repeats)
     if not refs or not reads:
         parser.error("no matching reference or reads")
     work = len(reads), sum(map(len, reads))
     print(f"reads={work[0]} bases={work[1]} references={len(refs)}")
-    matched = blind(reads, refs, args.repeats, rna=args.rna)
+    matched = blind(reads, refs, args.repeats, rna=args.rna, genomic=args.genomic)
     print("provisional candidates", sorted(matched))
     if args.alleles:
         names = {normalize_allele(a)[0] for a in args.alleles}

@@ -14,6 +14,7 @@ from .common import alignment, open_text, validate_build
 from .hla import (
     _allele_names,
     _counting_panel,
+    _word_array,
     alignment_regions,
     count_allele_reads_from_bam,
     count_allele_reads_from_sequences,
@@ -23,6 +24,7 @@ from .hla import (
     iter_bam_region_sequences,
     normalize_allele,
 )
+from .hla_pairs import read_evidence, read_pair
 from .loci import GeneIntervals
 
 CLASS_I = {"HLA-A", "HLA-B", "HLA-C"}
@@ -131,8 +133,7 @@ def _best_pair(
             continue
         base = next((n for n in names if n == n.rstrip("NLSCAQ")), None)
         if base is not None and all(
-            normalize_allele(n)[0].rstrip("NLSCAQ") == normalize_allele(base)[0]
-            and references[n] == references[base]
+            normalize_allele(n)[0].rstrip("NLSCAQ") == normalize_allele(base)[0] and references[n] == references[base]
             for n in names
         ):
             matches[mask] = [base]
@@ -221,7 +222,7 @@ def _best_pair(
 @lru_cache(maxsize=8)
 def _reference_words(panel: tuple[tuple[str, str], ...], k: int) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
     """Cache only reference content. Each allele is a list of indices into the locus dictionary."""
-    unique = [np.unique(np.asarray(encode_kmers_2bit(seq, k), dtype=np.uint64)) for _, seq in panel]
+    unique = [np.unique(_word_array(seq, k)) for _, seq in panel]
     words = np.unique(np.concatenate(unique))
     indices = tuple(np.searchsorted(words, row).astype(np.int32) for row in unique)
     for array in (words, *indices):
@@ -347,16 +348,24 @@ def _rna_pair(
 
 
 def infer_hla_candidates(
-    sequences: Iterable[str], references: Mapping[str, str], *, min_reads: int = 3, k: int = 21, rna: bool = False
+    sequences: Iterable[str],
+    references: Mapping[str, str],
+    *,
+    min_reads: int = 3,
+    k: int = 21,
+    rna: bool = False,
+    genomic: bool = False,
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
     Return two-field names with the supported reference sequences. Ties at
     higher resolution retain the shared name and one best-scoring template.
-    For a single class I coding panel, pass rna=True to enable depth-weighted
-    scoring of well-covered RNA at the default word length. One match never
-    establishes homozygosity.
+    At the default word length pass rna=True for coding sequences, or
+    genomic=True for genomic sequences, to consider read linkage at a
+    single class I locus. One match never establishes homozygosity.
     """
+    if rna and genomic:
+        raise ValueError("Choose a coding RNA panel or a genomic DNA panel")
     if min_reads < 1 or not 1 <= k <= 31:
         raise ValueError("Expected positive min_reads and k in [1, 31]")
     grouped: dict[str, list[str]] = defaultdict(list)
@@ -365,12 +374,30 @@ def infer_hla_candidates(
     indexes = {}
     shared: set[int] = set()
     relevant: set[int] = set()
+    linked = (rna or genomic) and len(grouped) == 1 and k == 21 and next(iter(grouped)) in CLASS_I
     for gene, alleles in grouped.items():
         indexes[gene] = _reference_words(tuple((a, references[a]) for a in alleles), k)
+        if linked:
+            continue
         keys = set(indexes[gene][0].tolist())
         shared.update(keys & relevant)
         relevant.update(keys)
-    observed, spans = _observations(sequences, relevant, k)
+    if linked:
+        gene = next(iter(grouped))
+        alleles = grouped[gene]
+        keys, indices = indexes[gene]
+        levels, signatures, spans = read_evidence(sequences, keys)
+        active = levels[levels >= min_reads]
+        if not active.size:
+            return {}
+        pair = read_pair(
+            alleles, indices, levels, float(np.quantile(active, 0.95)), min_reads, signatures, references, rna=rna
+        )
+        if pair is not None:
+            return {a: references[seq] for a, seq in sorted(pair.items())}
+        observed = Counter({int(keys[i]): int(levels[i]) for i in np.flatnonzero(levels)})
+    else:
+        observed, spans = _observations(sequences, relevant, k)
     chosen = {}
     for gene, alleles in grouped.items():
         # A Python integer serves as a compact set of observed words. Pair unions
@@ -455,7 +482,7 @@ def hla_from_alignments(
 
     def reads(path, gene):
         return iter_bam_region_sequences(
-            path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename
+            path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename, gene=gene
         )
 
     genes = {normalize_allele(a)[1] for a in (requested or given)} or (
@@ -504,7 +531,9 @@ def hla_from_alignments(
                 first = next(seqs, None)
                 if first is None or not choices:
                     continue
-                inferred = infer_hla_candidates(chain((first,), seqs), choices, min_reads=min_reads, rna=label == "rna")
+                inferred = infer_hla_candidates(
+                    chain((first,), seqs), choices, min_reads=min_reads, rna=label == "rna", genomic=genomic
+                )
                 if inferred:
                     selected.update(inferred)
                     templates[genomic].update(inferred)
@@ -566,8 +595,9 @@ def cell_allele_counts(
                     batch.clear()
 
             region = hla_region(gene, genome_build, gene_intervals)
-            for reg in alignment_regions(bam.references, region):
-                for read in bam.fetch(region=reg):
+            for reg in alignment_regions(bam.references, region, gene=gene):
+                records = bam.fetch(contig=reg) if reg.startswith("HLA-") else bam.fetch(region=reg)
+                for read in records:
                     if read.flag & 0xF04 or not read.has_tag("CB") or not read.query_sequence:
                         continue
                     barcode = read.get_tag("CB")

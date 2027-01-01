@@ -89,7 +89,7 @@ def fetch_imgt_hla_fasta(release: str = IMGT_HLA_RELEASE, *, genomic: bool = Fal
 _BASE_LOOKUP = np.array([_BASE_TO_2BIT.get(i, 4) for i in range(256)], dtype=np.uint8)
 
 
-def _array_kmers(seq: str, k: int) -> list[int]:
+def _word_windows(seq: str, k: int) -> tuple[np.ndarray, np.ndarray]:
     """Build all k-mers by doubling adjacent blocks, excluding ambiguous bases."""
     bases = _BASE_LOOKUP[np.frombuffer(seq.encode("ascii", "replace"), dtype=np.uint8)]
     valid = bases < 4
@@ -104,7 +104,12 @@ def _array_kmers(seq: str, k: int) -> list[int]:
         reverse = (reverse[step:] << (2 * step)) | (reverse[:-step] & mask)
         valid = valid[:-step] & valid[step:]
         size += step
-    return np.minimum(forward, reverse)[valid].tolist()
+    return np.minimum(forward, reverse), valid
+
+
+def _word_array(seq: str, k: int) -> np.ndarray:
+    codes, valid = _word_windows(seq, k)
+    return codes[valid]
 
 
 def encode_kmers_2bit(seq: str, k: int = 21) -> list[int]:
@@ -112,7 +117,7 @@ def encode_kmers_2bit(seq: str, k: int = 21) -> list[int]:
     if not (1 <= k <= 31) or len(seq) < k:
         return []
     if len(seq) >= 512:
-        return _array_kmers(seq, k)
+        return _word_array(seq, k).tolist()
     mask = (1 << (2 * k)) - 1
     shift = 2 * (k - 1)
     fwd = 0
@@ -267,7 +272,7 @@ def count_allele_reads_from_sequences(
     return counts, resolved if use_parakeet else "python"
 
 
-def alignment_regions(names: Sequence[str], region: str) -> list[str]:
+def alignment_regions(names: Sequence[str], region: str, *, gene: str | None = None) -> list[str]:
     """Resolve primary names and MHC alternate haplotypes without guessing ALT offsets."""
     name, _, interval = region.partition(":")
     alt = name[3:] if name.startswith("chr") else "chr" + name
@@ -275,11 +280,15 @@ def alignment_regions(names: Sequence[str], region: str) -> list[str]:
     regions = [primary + ":" + interval if interval else primary] if primary else []
     if name in ("chr6", "6"):
         regions.extend(n for n in names if n.removeprefix("chr").startswith(("6_GL", "6_KI")) and n.endswith("_alt"))
+        if gene:
+            # GRCh38 analysis sets include allele contigs. Their labels guide
+            # extraction by locus only. Never use them as allele observations.
+            regions.extend(n for n in names if n.startswith(gene + "*"))
     return regions
 
 
 def iter_bam_region_sequences(
-    bam_path: str | Path, region: str, *, reference_filename: str | Path | None = None
+    bam_path: str | Path, region: str, *, reference_filename: str | Path | None = None, gene: str | None = None
 ) -> Iterable[str]:
     """Stream primary read sequences overlapping region via pysam or samtools."""
     try:
@@ -296,7 +305,9 @@ def iter_bam_region_sequences(
             for x in line.split()
             if x.startswith("SN:")
         ]
-        for reg in alignment_regions(names, region):
+        for reg in alignment_regions(names, region, gene=gene):
+            if reg.startswith("HLA-"):
+                reg = "{" + reg + "}"  # Quote colons in a samtools region.
             proc = subprocess.run(
                 ["samtools", "view", "-F", "3844", *opts, str(bam_path), reg],
                 check=True,
@@ -309,8 +320,9 @@ def iter_bam_region_sequences(
                     yield cols[9]
         return
     with bam:
-        for reg in alignment_regions(bam.references, region):
-            for read in bam.fetch(region=reg):
+        for reg in alignment_regions(bam.references, region, gene=gene):
+            records = bam.fetch(contig=reg) if reg.startswith("HLA-") else bam.fetch(region=reg)
+            for read in records:
                 if not read.flag & 0xF04 and read.query_sequence:
                     yield read.query_sequence
 
@@ -347,7 +359,10 @@ def count_allele_reads_from_bam(
         for gene in sorted(genes):
             refs = {a: s for a, s in allele_sequences.items() if normalize_allele(a)[1] == gene}
             seqs = iter_bam_region_sequences(
-                bam_path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename
+                bam_path,
+                hla_region(gene, genome_build, gene_intervals),
+                reference_filename=reference_filename,
+                gene=gene,
             )
             subcounts, used = count_allele_reads_from_sequences(seqs, refs, k=k, backend=backend)
             counts.update(subcounts)

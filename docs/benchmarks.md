@@ -1,6 +1,6 @@
 # How fast is Flyby?
 
-For the independent accuracy results, read [blind HLA typing on 24 held-out donors](hla-benchmark.md).
+For blind HLA accuracy, see the [matched DNA and RNA benchmark](hla-assays.md) and [earlier RNA evaluation](hla-benchmark.md).
 
 For current timings, see [0.2.20 performance, inputs and reproduction](performance.md).
 

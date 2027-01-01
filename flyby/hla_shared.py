@@ -11,7 +11,7 @@ import numpy as np
 from .hla import normalize_allele
 from .hla_pairs import FragmentEvidence, _fragment_classes, _unpack
 
-MODEL = "flyby-shared-v1"
+MODEL = "flyby-shared-v2"
 MAX_NAMES = 64
 TIE = 1e-8
 
@@ -160,6 +160,115 @@ def _summary(p, top, mean, weight):
     )
 
 
+def _partial(keys, runs, loci, project):
+    """Keep a fallback observation only with independent, ranked confirmation."""
+    normal = [k for k in keys if runs[k]["source"] == "normal"]
+    if not normal or not all(loci[k]["status"] == "fallback" for k in normal):
+        return None
+    name = loci[normal[0]]["calls"]
+    if len(name) != 1 or any(loci[k]["calls"] != name for k in keys):
+        return None
+    rna = [k for k in keys if runs[k]["source"] == "rna" and loci[k]["status"] == "single"]
+    if not rna:
+        return None
+    support = {}
+    for key in normal + rna:
+        data = project(key, tuple(name))
+        if isinstance(data, str):
+            return None
+        p = data[0]
+        support[key] = float(p.total - p.neither[0])
+        if support[key] < 3:
+            return None
+    anchor = min(normal, key=lambda k: (-support[k], k))
+    return dict(
+        status="partial_normal",
+        basis="confirmed_fallback",
+        anchor=anchor,
+        normal_calls=name,
+        calls=name,
+        changed=False,
+        confidence=None,
+        partial_support=support,
+        review_reasons=["unranked_normal"],
+    )
+
+
+def _protect_agreement(decision, runs, loci, projections):
+    """Preserve replicated observations when supplemental data contradict their own ranking."""
+    keys = sorted(projections)
+    primary = [k for k in keys if runs[k]["source"] == "normal" and runs[k]["technology"] in ("short", "hifi")]
+    extra = [
+        k
+        for k in keys
+        if runs[k]["source"] == "rna" or (runs[k]["source"] == "normal" and runs[k]["technology"] == "ont")
+    ]
+    if not primary or not extra or len(primary) + len(extra) != len(keys):
+        return decision
+    original = loci[primary[0]]["calls"]
+    if not original or any(
+        loci[k]["calls"] != original or loci[k].get("realignment", {}).get("status") == "revised" for k in primary
+    ):
+        return decision
+    reason = None
+    # A single name remains partial. Never turn two singletons into proof
+    # of homozygosity or discard a partner reported by high-quality DNA.
+    if decision["status"] == "possible_dropout" and len(original) == 1:
+        if (
+            decision["alternatives"][0]["alleles"] == original
+            and all(loci[k]["status"] == "single" for k in primary)
+            and all(loci[k]["status"] in ("single", "pair") and set(original) <= set(loci[k]["calls"]) for k in extra)
+        ):
+            reason = "unconfirmed_partner"
+    elif (
+        decision["status"] in ("refined", "supported")
+        and len(original) == 2
+        and decision["calls"] != original
+        and all(loci[k]["status"] == "pair" for k in keys)
+    ):
+        removed = set(original).difference(decision["calls"])
+        if all(loci[k]["calls"] == original for k in extra):
+            reason = "independent_pair_agreement"
+        elif (
+            all(not loci[k]["evidence_tie"] and (loci[k]["gap"] or 0) >= 0.01 for k in primary)
+            and all(removed <= set(loci[k]["calls"]) for k in extra)
+            and all(k in primary or runs[k]["source"] == "rna" for k in keys)
+        ):
+            reason = "replicated_allele"
+    if reason is None:
+        return decision
+    decision["review_reasons"].append(reason)
+    return dict(
+        decision,
+        status="partial_normal" if len(original) == 1 else "independent_agreement",
+        calls=original,
+        changed=original != decision["normal_calls"],
+        model_calls=decision["calls"],
+        model_status=decision["status"],
+        confirming_runs=keys,
+    )
+
+
+def review(decision, runs, loci):
+    """Flag fragile results even when the top model weight is numerically close to one."""
+    if decision.get("basis") != "shared_fragments" or len(decision["calls"]) != 2:
+        return
+    reasons = decision["review_reasons"]
+    if decision["alternatives"][0]["model_weight"] < 0.95:
+        reasons.append("competing_model_weight")
+    keys = decision["leader_support"]
+    pairs = {tuple(loci[k]["calls"]) for k in keys if loci[k]["status"] == "pair"}
+    if tuple(decision["calls"]) not in pairs:
+        reasons.append("no_independent_pair")
+    for k in keys:
+        omitted = decision["leave_one_out"][k]
+        if omitted["status"] == "no_normal_evidence" or omitted["calls"] == decision["calls"]:
+            continue
+        if len(pairs) > 1 or runs[k]["source"] == "rna" or runs[k]["technology"] == "ont":
+            reasons.append("library_sensitive")
+            break
+
+
 def scorer(runs, loci, evidence, gene):
     """Cache projections within one locus, including exact leave-one-library-out reruns."""
 
@@ -181,8 +290,10 @@ def scorer(runs, loci, evidence, gene):
         return p, *_likelihood(p, run["source"], run["assay"], run["technology"])
 
     def decide(keys, baseline):
-        if len(keys) < 2 or baseline["status"] in ("no_normal_evidence", "normal_conflict"):
+        if len(keys) < 2 or baseline["status"] == "normal_conflict":
             return baseline
+        if baseline["status"] == "no_normal_evidence":
+            return _partial(keys, runs, loci, project) or baseline
         anchor = baseline["anchor"]
         reference = evidence.get(anchor, {}).get(gene)
         if reference is None:
@@ -241,7 +352,7 @@ def scorer(runs, loci, evidence, gene):
                     model_calls=decision["calls"],
                     confirming_normals=sorted(normals),
                 )
-        return decision
+        return _protect_agreement(decision, runs, loci, projections)
 
     return decide
 

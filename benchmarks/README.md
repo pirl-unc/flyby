@@ -501,7 +501,8 @@ two-field names recovered at resolved loci. See [results and limits](../docs/mul
 Follow the setup in [matched genomic libraries](#matched-genomic-libraries)
 through the reference and table downloads. Use IPD 3.65.0 for both panels.
 The registered inputs combine [genomic libraries](hla_multimodal.tsv),
-[12 earlier RNA donors](hla_assays.tsv) and [17 additional families](hla_shared.tsv).
+[12 earlier RNA donors](hla_assays.tsv) [17 additional families](hla_shared.tsv) and
+[follow-up RNA libraries](hla_rna_followup.tsv) linked to the genomic families.
 Use a fresh prediction directory. Calling checks the reference hashes,
 sample counts and builds. Only scoring reads truth labels.
 
@@ -513,7 +514,7 @@ path = Path("out/multimodal/hla_nuc.fasta")
 if not path.exists():
     path.symlink_to(fetch_imgt_hla_fasta("3650", genomic=False).resolve())
 PY
-for group in development reserved catalog pilot rna; do
+for group in development reserved catalog pilot rna followup; do
   dir="out/shared/$group"
   python -m benchmarks.hla_shared prepare "$group" "$data" "$dir" --reference "$ref"
   python -m benchmarks.hla_shared call "$group" "$data" "$dir" --cache out/shared/index
@@ -529,9 +530,24 @@ unpaired Geuvadis donor per family in donor order, excluding families
 already used for DNA testing. Call with known links at each library's
 build. Do not use these slices as a patient identity panel.
 
+The follow-up group reuses WES and WGS from the development and reserved
+groups, with an additional Geuvadis library per donor. The group tests a
+new library on existing DNA. Do not pool it with DNA as independent donors.
+Use the archived sample links, the same indexed intervals and the mapped
+counts in the manifest. One planned Geuvadis file (NA11918) failed index
+verification and is excluded.
+
 `shared_gains` and `shared_losses` compare exact sets on the same labels.
 `without_*` omits an assay in three-library groups. `before_normal_guard`
-retains the result before the replicated-normal safeguard. With a local
+retains the result before agreement safeguards. In `add_rna/wgs`, compare
+independent WGS with the shared result after omitting WES. The `wes` arm
+omits WGS and the `both` arm compares shared DNA with and without RNA.
+Analogous arms cover ONT and HiFi. A gain corrects a failure and a loss
+introduces one, including withheld calls. `added_assay_pp_95` gives paired
+donor bootstrap intervals in percentage points for each arm. The
+`high_weight_pairs` counts include reported pairs matching the model
+leader with weight at least 0.95. This is an audit threshold only.
+See [paired results](../docs/hla-reliability.md). With a local
 `ciwd.csv`, report name recovery by CIWD category. The percentile interval
 resamples donors with resolved labels 10,000 times with seed 31, keeping
 each donor's paired calls and labels together. See

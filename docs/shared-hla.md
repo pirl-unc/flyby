@@ -1,4 +1,6 @@
-# Shared HLA evidence in 0.2.31
+# Shared HLA evidence
+
+For the safeguards introduced in 0.2.32, see [adding RNA and long reads](hla-reliability.md).
 
 Use `--joint-hla shared` to test the same candidate HLA-A, B and C genotypes
 against the fragments in each identity-verified library. A normal genome
@@ -86,10 +88,11 @@ bounded sequence-diversity credit once per allele slot, including both
 slots for a singleton. This heuristic can favor common templates. It
 does not estimate ancestry or population frequency.
 
-Strong discordant normal pairs veto inference. Without ranked normal
-evidence there is no call. Ties, flat evidence across competing sets,
+Strong discordant normal pairs veto inference. Reporting a pair requires
+ranked normal evidence. A [partial observation](hla-reliability.md) can
+survive when a ranked RNA singleton confirms a fallback normal name. Ties, flat evidence across competing sets,
 fewer than three normal fragments exclusive to either partner or a
-singleton replacing a normal pair all withhold a call. A proposed revision
+singleton replacing a normal pair all withhold the pair. A proposed revision
 from tumor or RNA cannot override a pair unanimously called by all retained
 normals across at least two assay/technology groups and recovered by a
 fresh normal-only comparison. That decision has status `normal_consensus`,
@@ -98,6 +101,8 @@ include small score gaps, ties or reversals before reference credit,
 incomplete panels and selective realignment revisions.
 
 ## Evaluation
+
+These results describe the original 0.2.31 model.
 
 Counts are exact unordered two-field sets over resolved labels. Withheld
 calls count as failures. All methods used the same public alignment slices

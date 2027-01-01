@@ -116,7 +116,7 @@ def test_patient_typing_obeys_qc_and_temporal_cutoff(tmp_path, monkeypatch, caps
     else:
         assert seen == ["R01.cram", "R02.cram"]
         if mode:
-            assert result["model"] == "flyby-shared-v1"
+            assert result["model"] == "flyby-shared-v2"
             assert result["loci"]["HLA-B"]["status"] == "supported"
             result = result["consensus"]
         assert result["loci"]["HLA-B"]["status"] == "corroborated"

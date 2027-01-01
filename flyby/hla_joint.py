@@ -296,6 +296,8 @@ def _combine(runs, rankings, *, evidence=None):
             if score:
                 check = score(remaining, check)
             decision["leave_one_out"][key] = dict(calls=check["calls"], status=check["status"])
+        if score:
+            hla_shared.review(decision, representatives, loci)
         results[gene] = decision
     result = dict(
         status="provisional",

@@ -245,3 +245,135 @@ def test_technical_replicate_never_enters_the_shared_panel():
     result = _combine(runs, ranks, evidence=data)
     assert result["excluded_replicates"] == ["c"]
     assert all(x["candidate_sets"] == 3 and x["calls"] == ["a", "b"] for x in result["loci"].values())
+
+
+def test_identical_ranked_pairs_survive_a_model_reversal():
+    # C was a screened candidate. Both independent rankers called AB.
+    runs = dict(
+        n=dict(role="normal", assay="WES", platform="Illumina", extraction="n", specimen="n", covered_sites=100),
+        x=dict(role="normal", assay="WGS", platform="ONT", extraction="x", specimen="n", covered_sites=100),
+    )
+    row = dict(
+        status="pair",
+        calls=["a", "b"],
+        alternatives=[dict(alleles=["a", "b"], score=1.0, evidence_score=1.0)],
+        gap=0.02,
+        evidence_tie=False,
+        screened=[dict(alleles=["a", "c"], reciprocal_gain=10)],
+    )
+    ranks = {k: dict(loci=dict.fromkeys(GENES, row)) for k in runs}
+    data = {k: dict.fromkeys(GENES, fragments(40, 9, 40)) for k in runs}
+    result = _combine(runs, ranks, evidence=data)
+    decision = result["loci"]["HLA-A"]
+    assert decision["calls"] == ["a", "b"] and decision["model_calls"] == ["a", "c"]
+    assert "independent_pair_agreement" in decision["review_reasons"]
+    assert result["review_loci"] == list(GENES)
+    assert decision["normal_pair_support"]["n"]["second_only"] == 9
+
+
+def test_single_name_is_partial_when_an_ont_partner_lacks_confirmation():
+    runs = dict(
+        n=dict(role="normal", assay="WES", platform="Illumina", extraction="n", specimen="n", covered_sites=100),
+        x=dict(role="normal", assay="WGS", platform="ONT", extraction="x", specimen="n", covered_sites=100),
+    )
+
+    def rank(names):
+        row = dict(
+            status="pair" if len(names) == 2 else "single",
+            calls=list(names),
+            gap=0.02,
+            evidence_tie=False,
+            screened=[],
+            alternatives=[dict(alleles=list(names), score=1.0, evidence_score=1.0)],
+        )
+        return dict(loci=dict.fromkeys(GENES, row))
+
+    ranks = dict(n=rank("a"), x=rank("ab"))
+    data = dict(n=dict.fromkeys(GENES, fragments(80, 0)), x=dict.fromkeys(GENES, fragments(8, 2)))
+    result = _combine(runs, ranks, evidence=data)
+    decision = result["loci"]["HLA-B"]
+    assert decision["calls"] == ["a"] and decision["status"] == "partial_normal"
+    assert decision["model_status"] == "possible_dropout"
+    assert "unconfirmed_partner" in decision["review_reasons"]
+    ranks["x"] = rank("bc")
+    assert not _combine(runs, ranks, evidence=data)["loci"]["HLA-B"]["calls"]
+
+
+def test_unranked_normal_needs_measured_support_and_ranked_rna():
+    runs = dict(
+        n=dict(role="normal", assay="WGS", platform="Illumina", extraction="n", specimen="n", covered_sites=100),
+        r=dict(role="tumor", assay="RNA", platform="Illumina", extraction="r", specimen="r", covered_sites=100),
+    )
+    fallback = dict(status="fallback", calls=["a"])
+    single = dict(status="single", calls=["a"], alternatives=[dict(alleles=["a"], score=1.0, evidence_score=1.0)])
+    ranks = dict(n=dict(loci=dict.fromkeys(GENES, fallback)), r=dict(loci=dict.fromkeys(GENES, single)))
+    data = {k: dict.fromkeys(GENES, fragments(7, 0)) for k in runs}
+    result = _combine(runs, ranks, evidence=data)
+    row = result["loci"]["HLA-A"]
+    assert row["calls"] == ["a"] and row["status"] == "partial_normal"
+    assert row["partial_support"] == {"r": 7, "n": 7} and row["confidence"] is None
+    assert not result["consensus"]["loci"]["HLA-A"]["calls"]
+    data["n"] = dict.fromkeys(GENES, fragments(1, 0))
+    assert not _combine(runs, ranks, evidence=data)["loci"]["HLA-A"]["calls"]
+
+
+def test_review_uses_independent_ranks_and_omission_even_at_high_weight():
+    from flyby.hla_shared import review
+
+    runs = dict(n=dict(source="normal", technology="short"), r=dict(source="rna", technology="short"))
+    loci = dict(n=dict(status="pair", calls=["a", "b"]), r=dict(status="pair", calls=["a", "c"]))
+    decision = dict(
+        basis="shared_fragments",
+        calls=["b", "c"],
+        review_reasons=[],
+        alternatives=[dict(model_weight=1.0)],
+        leader_support=dict(n={}, r={}),
+        leave_one_out=dict(
+            n=dict(status="no_normal_evidence", calls=[]), r=dict(status="normal_only", calls=["a", "b"])
+        ),
+    )
+    review(decision, runs, loci)
+    assert set(decision["review_reasons"]) == {"no_independent_pair", "library_sensitive"}
+    decision.update(review_reasons=[], calls=["a", "b"], alternatives=[dict(model_weight=0.93)])
+    review(decision, runs, loci)
+    assert decision["review_reasons"] == ["competing_model_weight"]
+
+
+def test_added_assay_scores_paired_gains_losses_and_high_weight_errors(tmp_path, monkeypatch):
+    from benchmarks import hla_shared
+
+    def reports(names):
+        return dict(loci={g: dict(calls=[k], status="single") for g, k in zip(GENES, names, strict=True)})
+
+    assays = dict(wes=reports("aaa"), wgs=reports("aba"), rna=reports("bab"))
+    loci = {}
+    for gene, call in zip(GENES, ("ab", "bc", "ac"), strict=True):
+        loci[gene] = dict(
+            calls=list(call),
+            status="supported",
+            alternatives=[dict(alleles=list(call), model_weight=0.99)],
+            leave_one_out=dict(wgs=dict(calls=["b"]), wes=dict(calls=["a"]), rna=dict(calls=["a"])),
+        )
+    result = dict(loci=loci, review_loci=["HLA-A"], shared_seconds=0.1, independent=assays, consensus=reports("aaa"))
+    (tmp_path / "donor.json").write_text(json.dumps(result))
+    monkeypatch.setattr(hla_shared, "check", lambda *_: None)
+    truth = {"donor": {"HLA-A": {"a"}, "HLA-B": {"b"}, "HLA-C": None}}
+    scores = hla_shared.score({"donor": assays}, tmp_path, truth)
+    assert scores["add_rna/wes"] == dict(loci=2, before=1, after=1, gains=1, losses=1)
+    assert scores["add_rna/both"] == dict(loci=2, before=1, after=0, gains=0, losses=1)
+    assert scores["added_assay_pp_95"]["add_rna/both"] == [-50, -50]
+    assert scores["high_weight_pairs"] == dict(loci=2, flagged=1, incorrect=2, unflagged_incorrect=1)
+
+
+def test_followup_pairs_existing_dna_with_new_rna():
+    genomic = {**groups("development"), **groups("reserved")}
+    followup = groups("followup")
+    assert len(followup) == 75
+    assert followup.keys() <= genomic.keys()
+    assert not (followup.keys() & (groups("pilot").keys() | groups("rna").keys()))
+    assert len({row["rna"]["family"] for row in followup.values()}) == len(followup)
+    for donor, row in followup.items():
+        for assay in ("wes", "wgs"):
+            assert row[assay] == genomic[donor][assay]
+        assert row["rna"]["source"].split("/")[-1].startswith(donor + ".")
+        assert row["rna"]["build"] == "GRCh37" and int(row["rna"]["mapped"]) > 0

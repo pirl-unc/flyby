@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from collections.abc import Callable
 from itertools import combinations
 from pathlib import Path
+from time import monotonic
 from typing import Any, Literal
 
 import yaml
 
 from .common import open_text, validate_build
+from .console import silent
 from .fingerprint import compare_fingerprints, fingerprint, load_panel
 from .mixture import screen_pair
 from .version import __version__
@@ -147,6 +150,20 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
     )
 
 
+def _marker_updates(progress, index, total, markers):
+    """Report real marker counts on long scans without printing one line per seek."""
+    last = monotonic()
+
+    def update(completed):
+        nonlocal last
+        now = monotonic()
+        if now - last >= 5:
+            progress(f"  Library {index}/{total}  {completed}/{markers} markers checked")
+            last = now
+
+    return update
+
+
 def profile_patient(
     manifest: str | Path,
     sites_vcf: str | Path,
@@ -160,12 +177,14 @@ def profile_patient(
     realign: bool = False,
     genomic_hla_fasta: str | Path | None = None,
     coding_hla_fasta: str | Path | None = None,
+    progress: Callable[[str], None] = silent,
 ) -> dict:
     """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
     if not isinstance(joint_hla, bool) and joint_hla not in ("consensus", "shared"):
         raise ValueError("Expected consensus or shared joint HLA mode")
     if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
         raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
+    progress("Checking manifest and fingerprint panel")
     root = Path(manifest).parent
     report = _manifest(Path(manifest), as_of_day)
     runs = report.pop("runs")
@@ -179,7 +198,8 @@ def profile_patient(
     evidence = {}
     imbalanced = {}
     summaries = []
-    for key, run in runs.items():
+    for index, (key, run) in enumerate(runs.items(), 1):
+        progress(f"Fingerprinting library {index}/{len(runs)}  {run['assay']}  {len(sites)} markers")
         alignment = root / run["path"]
         stat = alignment.stat()
         inode = (stat.st_dev, stat.st_ino)
@@ -189,7 +209,8 @@ def profile_patient(
         ref = Path(reference_filename) if reference_filename else None
         if "reference_filename" in run:
             ref = root / run["reference_filename"]
-        counts = fingerprint(alignment, sites, build, ref)
+        update = _marker_updates(progress, index, len(runs), len(sites)) if progress is not silent else None
+        counts = fingerprint(alignment, sites, build, ref, update)
         evidence[key] = counts
         imbalanced[key] = roles[run["specimen"]] == "tumor" or run["assay"] == "RNA"
         record = {
@@ -210,6 +231,7 @@ def profile_patient(
         }
         summaries.append(dict(**record, covered_sites=int((counts[:, 0] >= 8).sum())))
     pairs = []
+    progress(f"Checking identity and mixtures across {len(runs) * (len(runs) - 1) // 2} library pairs")
     for left, right in combinations(runs, 2):
         dependency = next(
             (f for f in ("library", "extraction", "aliquot", "specimen") if runs[left][f] == runs[right][f]), None
@@ -239,9 +261,15 @@ def profile_patient(
         status_counts=dict(statuses),
         review_required=not pairs or statuses["match"] != len(pairs),
     )
+    if result["review_required"]:
+        progress("Identity review required. Joint analyses are blocked.")
+    else:
+        progress("Identity checks passed")
     if track_somatic:
         from .trajectories import track_markers
 
+        if not result["review_required"]:
+            progress("Checking somatic markers across visits")
         result["somatic"] = track_markers(result, runs, root, reference_filename)
     if joint_hla:
         from .hla_joint import joint_hla as type_joint
@@ -256,5 +284,11 @@ def profile_patient(
             hla_cache=hla_cache,
             realign=realign,
             shared=joint_hla == "shared",
+            progress=progress,
         )
+        joint = result["joint_hla"]
+        if joint["status"] == "no_normal_dna":
+            progress("Skipping joint HLA. No normal DNA available.")
+        elif joint["loci"]:
+            progress(f"HLA review requested at {len(joint['review_loci'])}/{len(joint['loci'])} loci")
     return result

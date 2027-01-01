@@ -24,7 +24,13 @@ with tempfile.TemporaryDirectory() as directory:
     if "--completion" not in sys.argv:
         Path(directory, "sitecustomize.py").write_text("import sys\nsys.modules['argcomplete'] = None\n")
     expected = set(Path(directory).iterdir())
-    for line, option in [("flyby ru", "run"), ("flyby run --out", "--output-dir")]:
+    for line, option in [
+        ("flyby ru", "run"),
+        ("flyby run --out", "--output-dir"),
+        ("flyby run --segmentation-pen", "--segmentation-penalty"),
+        ("flyby patient --joint-hla sh", "shared"),
+        ("flyby rank-hla --prog", "--progress"),
+    ]:
         output = Path(directory) / "candidates"
         output.write_text("")
         env = dict(

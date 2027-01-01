@@ -7,7 +7,7 @@ import itertools
 import random
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -381,6 +381,7 @@ def pileup_counts(
     reference_filename: str | Path | None = None,
     deduplicate_umis: bool = True,
     biallelic_only: bool = False,
+    on_window: Callable[[int], None] | None = None,
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """Count complete alleles in sorted windows, sharing seeks across nearby sites."""
     counts: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
@@ -390,8 +391,13 @@ def pileup_counts(
         return {}
     with alignment(path, reference_filename) as bam:
         names = reference_names(bam)
+        completed = 0
         for chrom, positions in _pileup_windows(variants, cram=bam.is_cram):
+            if on_window:
+                completed += sum(map(len, positions.values()))
             if chrom not in names:
+                if on_window:
+                    on_window(completed)
                 continue
             for col in bam.pileup(
                 names[chrom],
@@ -441,6 +447,8 @@ def pileup_counts(
                         bias[v.mutation_id] = {**evidence, "flags": flags}
                     for cell, tally in sites.items():
                         counts[cell][v.mutation_id] = (sum(tally.values()), tally["alt"])
+            if on_window:
+                on_window(completed)
     return dict(counts)
 
 

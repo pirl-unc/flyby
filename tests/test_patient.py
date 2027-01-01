@@ -99,7 +99,7 @@ def test_manifest_as_of_and_shared_material(tmp_path, monkeypatch):
         (tmp_path / run["path"]).touch()
     seen = []
 
-    def collect(alignment, sites, build, ref):
+    def collect(alignment, sites, build, ref, on_window=None):
         seen.append(alignment)
         return np.column_stack((np.full(len(sites), 40), np.arange(len(sites)) % 3 * 20))
 
@@ -164,7 +164,9 @@ def test_panel_pileup_excludes_other_bases_and_multiple_samples(tmp_path):
             rec.mapping_quality = 60
             out.write(rec)
     pysam.index(str(path))
-    assert fingerprint(path, sites, "GRCh38").tolist() == [[2, 1]]
+    updates = []
+    assert fingerprint(path, sites, "GRCh38", on_window=updates.append).tolist() == [[2, 1]]
+    assert updates == [1]
     with pytest.raises(ValueError, match="build"):
         fingerprint(path, sites, "GRCh37")
     header["RG"] = [{"ID": "1", "SM": "N1"}, {"ID": "2", "SM": "N2"}]

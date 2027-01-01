@@ -1,0 +1,120 @@
+"""Plain terminal output. Leave structured output and progress on separate streams."""
+
+from __future__ import annotations
+
+import sys
+from time import monotonic
+
+
+def silent(message: str) -> None:
+    """Library calls produce no output unless a progress callback is supplied."""
+
+
+class Progress:
+    """Write elapsed time and actual work stages, without sample identifiers."""
+
+    def __init__(self, enabled: bool | None):
+        self.start = monotonic()
+        self.enabled = sys.stderr.isatty() if enabled is None else enabled
+
+    def __call__(self, message: str) -> None:
+        if self.enabled:
+            minutes, seconds = divmod(int(monotonic() - self.start), 60)
+            print(f"[{minutes:02}:{seconds:02}] {message}", file=sys.stderr, flush=True)
+
+
+def _hla_table(report, *, joint):
+    if not report["loci"]:
+        return []
+    rows = [("Locus", "Reported names", "Decision", "Review")]
+    notes = []
+    for gene, row in report["loci"].items():
+        status = row["status"]
+        calls = row["calls"]
+        if joint:
+            review = gene in report["review_loci"]
+        else:
+            from .hla_rank import stratum
+
+            review = stratum(row) != "separated"
+            if status == "pair" and review:
+                notes.append(f"{gene}   tied or poorly separated alternatives")
+            if row.get("ont_extension", {}).get("changed"):
+                review = True
+                notes.append(f"{gene}   ONT extension suggests {' / '.join(row['ont_extension']['calls'])}")
+            if row.get("realignment", {}).get("status") == "revised":
+                review = True
+                notes.append(f"{gene}   recheck suggests {' / '.join(row['realignment']['calls'])}")
+        names = " / ".join(a.removeprefix(gene + "*") for a in calls)
+        rows.append((gene, names or "-", status.replace("_", " "), "yes" if review else "-"))
+        if reasons := row.get("review_reasons"):
+            labels = {
+                "competing_model_weight": "competing genotypes",
+                "library_sensitive": "changes when a library is omitted",
+                "no_independent_pair": "no library independently called this pair",
+                "unconfirmed_partner": "second allele unconfirmed",
+                "replicated_allele": "kept allele supported by multiple libraries",
+                "independent_pair_agreement": "kept pair called by individual libraries",
+                "replicated_normal_pair": "kept pair confirmed by normal DNA",
+                "unranked_normal": "partial normal call confirmed by RNA",
+                "prior_reversal": "reference credit changed the leader",
+            }
+            notes.append(f"{gene}   " + ", ".join(labels.get(reason, reason.replace("_", " ")) for reason in reasons))
+    widths = [max(map(len, col)) for col in zip(*rows, strict=True)]
+    lines = ["  ".join(s.ljust(w) for s, w in zip(row, widths, strict=True)).rstrip() for row in rows]
+    if notes:
+        from textwrap import wrap
+
+        lines.append("")
+        for note in notes:
+            lines.extend(wrap(note, width=78, subsequent_indent="        "))
+    lines.extend(["", "Provisional calls. One name does not establish homozygosity."])
+    return lines
+
+
+def summary(command: str, result: dict) -> str:
+    if command == "rank-hla":
+        lines = [
+            f"HLA ranking   {result['assay'].upper()}   {result['platform']} reads",
+            "",
+            *_hla_table(result, joint=False),
+        ]
+    elif command == "patient":
+        qc = "review required" if result["review_required"] else "passed"
+        labels = {"match": "Matched", "conflict": "Conflicts", "review": "Review", "insufficient": "Insufficient"}
+        counts = "   ".join(f"{labels.get(k, k)} {n}" for k, n in sorted(result["status_counts"].items()))
+        lines = [
+            f"Specimens   {len(result['specimens'])}   Libraries   {len(result['runs'])}",
+            f"Identity   {qc}   {counts or 'no comparisons'}",
+        ]
+        if result["review_required"]:
+            if any("dna_mixture_signal" in pair["flags"] for pair in result["pairs"]):
+                lines.append("Possible DNA mixture. Review the per-pair mixture estimates.")
+            else:
+                lines.append("Check the pairwise evidence before combining runs.")
+        if joint := result.get("joint_hla"):
+            label = "shared" if joint.get("model") else "consensus"
+            status = joint["status"].replace("_", " ")
+            if not joint["loci"]:
+                lines.append(f"Joint HLA   {status}")
+            else:
+                lines.extend(
+                    [
+                        "",
+                        f"Joint HLA   {label}   Replicates excluded   {len(joint['excluded_replicates'])}",
+                        "",
+                        *_hla_table(joint, joint=True),
+                    ]
+                )
+        if somatic := result.get("somatic"):
+            lines.extend(["", f"Somatic markers   {len(somatic['markers'])}   {somatic['status'].replace('_', ' ')}"])
+    else:
+        purity = result["purity"]
+        lines = [
+            "Specimen   " + result["assessment"].replace("_", " "),
+            f"Mutations   {result['n_mutations']}   Copy number segments   {result['n_segments']}",
+            f"RNA genes   {result['rna_genes']}   HLA names   {result['n_hla_alleles']}",
+            "Purity   " + ("unresolved" if purity is None else f"{purity:.1%}"),
+            f"Results   {result['output_dir']}",
+        ]
+    return "\n".join(lines) + "\n"

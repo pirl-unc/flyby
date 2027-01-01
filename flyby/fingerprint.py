@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -65,7 +66,13 @@ def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Varia
     return [Variant(c, p, r, a) for c, p, r, a, _ in chosen], np.array([v[-1] for v in chosen])
 
 
-def fingerprint(path: Path, sites: list[Variant], build: str, reference: Path | None = None) -> np.ndarray:
+def fingerprint(
+    path: Path,
+    sites: list[Variant],
+    build: str,
+    reference: Path | None = None,
+    on_window: Callable[[int], None] | None = None,
+) -> np.ndarray:
     """Return depth and alternate count per marker. Missing data have zero depth."""
     with alignment(path, reference) as handle:
         names = reference_names(handle)
@@ -74,7 +81,9 @@ def fingerprint(path: Path, sites: list[Variant], build: str, reference: Path | 
             _check_length(build, length, path.name)
         if len({r["SM"] for r in handle.header.to_dict().get("RG", []) if r.get("SM")}) > 1:
             raise ValueError(f"Multiple samples in {path.name}. Split the alignment before comparison.")
-    counts = pileup_counts(path, sites, reference_filename=reference, biallelic_only=True).get("bulk", {})
+    counts = pileup_counts(path, sites, reference_filename=reference, biallelic_only=True, on_window=on_window).get(
+        "bulk", {}
+    )
     return np.array([counts.get(v.mutation_id, (0, 0)) for v in sites], dtype=np.int64)
 
 

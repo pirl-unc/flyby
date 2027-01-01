@@ -6,6 +6,26 @@ Flyby is exploratory research software for human GRCh37 and GRCh38 data. It cann
 
 Install from [PyPI](https://pypi.org/project/flyby/) with `pip install flyby` or add extras such as `pip install 'flyby[bam,rna]'`.
 
+## Choose a workflow
+
+| Goal | Command | First result to inspect |
+|---|---|---|
+| Profile one specimen | `flyby run --somatic-vcf calls.vcf -o results --summary` | `results/summary.md` |
+| Check multiple libraries | `flyby patient --manifest case.yaml --sites-vcf panel.vcf.gz --summary -o qc.json` | Identity and mixture flags |
+| Compare HLA alternatives for one library | `flyby rank-hla --bam normal.bam --assay wes --platform short --summary -o hla.json` | Calls and review flags |
+
+Run `flyby` for the command list, `flyby run --help` for common inputs and
+`flyby run --help-all` for all settings. These examples assume GRCh38.
+The patient manifest records each library's build.
+
+Progress goes to stderr in a terminal. Use `--progress` for captured logs,
+`--no-progress` to disable it or `--quiet` to suppress both progress and
+standard output. The three commands above accept `--summary` to print a
+short report. Keep `-o` to save the full result. Without `--summary`, existing
+JSON and file output work as before. The Python APIs `run`, `rank_hla`
+and `profile_patient` accept an optional `progress=callback` taking a single
+message. They stay silent by default.
+
 ## How to use Flyby
 
 Use `flyby run` for **one specimen**. Give it the measurements you have, open `summary.md`, then check the observations in the linked tables. You can add evidence on a later run. Keep runs in separate directories so an earlier result is always available for comparison.
@@ -82,6 +102,16 @@ pass identity screening. This opt-in report contains allele names. Inspect
 Use [`--joint-hla shared`](docs/shared-hla.md) to score the same candidate
 pairs against each library's fragments and compare allele balance across
 samples. This experimental mode also returns the original consensus.
+For a short table with review flags and a full compressed report, run
+
+```sh
+flyby patient --manifest patient.yaml --sites-vcf panel.vcf.gz \
+  --joint-hla shared --summary -o patient.json.gz
+```
+
+A single reported name leaves the second copy unresolved. The [review
+criteria and paired benchmarks](docs/hla-reliability.md) explain when a
+library can change a call and how often that helped in testing.
 
 For DNA comparisons with an independent normal, check each pair's
 `mixtures` for directional evidence of unrelated DNA. Add a `somatic_vcf`

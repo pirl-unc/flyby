@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 from . import hla_shared
+from .console import silent
 from .hla_rank import GENES, rank_hla
 from .hla_ranking import ont_extension
 
@@ -333,7 +335,19 @@ def _platform(value):
     return "short" if "illumina" in name else "other"
 
 
-def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache=None, realign=False, shared=False):
+def joint_hla(
+    report,
+    runs,
+    root: Path,
+    reference,
+    genomic,
+    coding,
+    *,
+    hla_cache=None,
+    realign=False,
+    shared=False,
+    progress: Callable[[str], None] = silent,
+):
     """Called only on the in-memory results of this manifest's QC pass."""
     if report["review_required"]:
         return dict(status="blocked_identity", loci={})
@@ -343,7 +357,8 @@ def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache
         return dict(status="no_normal_dna", loci={})
     ranked = {}
     evidence = {k: {} for k in _representatives(sources)} if shared else None
-    for key, run in runs.items():
+    for index, (key, run) in enumerate(runs.items(), 1):
+        progress(f"Ranking HLA for library {index}/{len(runs)}  {run['assay']}")
         assay = run["assay"].lower()
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
         platform = _platform(run["platform"])
@@ -359,6 +374,7 @@ def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache
             hla_cache=hla_cache,
             _evidence=evidence.get(key) if evidence is not None else None,
         )
+    progress("Scoring shared genotypes and library omissions" if shared else "Comparing HLA rankings")
     result = _combine(sources, ranked, evidence=evidence)
     result["independent"] = ranked
     return result

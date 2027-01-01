@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache, partial
 from pathlib import Path
 
 from .common import open_text, validate_build
+from .console import silent
 from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences
 from .hla_index import indexed_locus
 from .hla_pairs import FragmentEvidence
@@ -70,6 +71,7 @@ def rank_hla(
     extend_ont: bool = False,
     calibration: str | Path | None = None,
     genes: Iterable[str] = GENES,
+    progress: Callable[[str], None] = silent,
     _evidence: dict[str, FragmentEvidence] | None = None,
 ) -> dict:
     """Rank independent blind alternatives. Keep fallback and singleton evidence explicit."""
@@ -87,6 +89,7 @@ def rank_hla(
         raise ValueError("The ONT extension requires ONT WGS")
     if not 1 <= limit <= 25:
         raise ValueError("Expected 1 to 25 ranked genotype sets")
+    progress("Preparing HLA reference")
     path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=assay != "rna")).resolve()
     stat = path.stat()
     digest = _digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
@@ -94,7 +97,8 @@ def rank_hla(
     panel = {} if cache else load_hla_panel(path)
     method = dict(model=MODEL, build=genome_build, sha256=digest, rescue=rescue)
     loci = {}
-    for gene in genes:
+    for index_number, gene in enumerate(genes, 1):
+        progress(f"Ranking {gene}  {index_number}/{len(genes)}")
         check = realign and gene == "HLA-B"
         # Inspect one extra pair for truncation and two rejected pairs for ONT ties.
         internal_limit = MAX_PAIRS + 1 if check else 2 if extend_ont else 1
@@ -126,6 +130,7 @@ def rank_hla(
         )
         locus = ranking.finish(calls)
         if check:
+            progress("Checking HLA-B realignment criteria")
             # The second iterator is lazy. Only close calls reopen this region.
             locus["realignment"] = recheck(
                 locus, ranking.templates, choices, sequences(), challenger=ranking.challenger, wes=assay == "wes"

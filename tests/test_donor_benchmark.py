@@ -66,3 +66,20 @@ def test_read_batching_retains_class_ii_and_ambiguous_loci():
     a, b = ("".join(rng.choices("ACGT", k=120)) for _ in range(2))
     refs = {"HLA-DRB1*01:01": a, "HLA-DRB1*03:01": b, "HLA-DRB1*04:01": b}
     assert infer_hla_candidates([a, b] * 5000, refs) == {"HLA-DRB1*01:01": a}
+
+
+def test_challenge_excludes_partial_and_multi_template_families():
+    import random
+
+    from benchmarks.hla_challenge import challenge
+
+    refs = {
+        "HLA-B*08:01:01": "ACGT" * 200,
+        "HLA-B*08:01:04": "TGCA" * 200,
+        "HLA-B*40:02": "GCTA" * 200,
+        "HLA-B*15:01": "ATCG" * 200,
+        "HLA-B*27:05": "ACGT" * 100,
+    }
+    [(reads, other, control)] = challenge(refs, {"HLA-B*40:02"}, random.Random(4), 1)
+    assert (other, control) == ("HLA-B*15:01", "HLA-B*40:02")
+    assert len(reads) == 2800 and all(len(read) == 100 for read in reads)

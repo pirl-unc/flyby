@@ -130,7 +130,7 @@ Use a checkout with the BAM extra, samtools with HTTPS support and enough room
 for the public slices. The download stage uses EBI indexed regions and the
 Flyby reference cache. Rerun preparation after any failed transfer. A cached
 BAM must match its source file's mapped count in [the manifest](geuvadis.tsv).
-Run the two evaluation commands offline.
+Run the evaluation commands offline after preparation.
 
 ```sh
 export PYTHONPATH="$PWD"
@@ -141,13 +141,26 @@ python benchmarks/donors.py out/geuvadis --split held-out --common
 
 Use `--split development` for the first four eligible donors in each group.
 The common-panel option builds a separate reference for comparison. It never
-loads the expected alleles into the matching or counting path.
+loads the expected alleles into the matching or counting path. The 0.2.21
+full-panel comparison uses the same manifest as 0.2.20. Run the commands on
+each tag with the same input directory to reproduce the comparison.
+
+The following offline checks use the full and common reference FASTAs created
+by `--prepare --common`. They generate reads from a common allele and a family
+with one coding template outside the common set. Each search sees the full
+locus. The first seed was used during development and the second after the
+scorer was fixed. These controls do not read donor BAMs or DNA labels.
+
+```sh
+python -m benchmarks.hla_challenge out/geuvadis --seed 433
+python -m benchmarks.hla_challenge out/geuvadis --seed 8761
+```
 
 For single-locus performance, choose the independent pair only for the
 counting stage. The blind stage always sees the entire requested locus.
 
 ```sh
-python benchmarks/hla.py out/geuvadis/NA18505.bam out/geuvadis/hla_nuc.fasta --build GRCh37 --alleles 'B*15:03' 'B*53:01'
+python benchmarks/hla.py out/geuvadis/NA18505.bam out/geuvadis/hla_nuc.fasta --build GRCh37 --rna --alleles 'B*15:03' 'B*53:01'
 PARAKEET_DEVICE_FALLBACK=error FLYBY_TEST_METAL=1 ./test.sh tests/test_hla_fast.py
 ```
 

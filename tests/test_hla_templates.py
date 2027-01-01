@@ -102,3 +102,69 @@ def test_reference_format_by_assay(monkeypatch, tmp_path):
         ("hla_gen.fasta.zip", "imgt_hla_3650_hla_gen.fasta", "flyby", True),
         ("hla_nuc.fasta", "imgt_hla_3650_hla_nuc.fasta", "flyby", False),
     ]
+
+
+def test_depth_weighting_recovers_weak_rna_partner_only_for_bulk_rna(monkeypatch):
+    a, _, _, b = _panel().values()
+    panel = {"HLA-B*08:01": a, "HLA-B*40:02": b}
+    reads = [a] * 100 + [b] * 5
+    assert infer_hla_candidates(reads, panel) == {"HLA-B*08:01": a}
+    assert infer_hla_candidates(reads, panel, rna=True) == panel
+    assert infer_hla_candidates(reads, panel, rna=True, min_reads=6) == {"HLA-B*08:01": a}
+    monkeypatch.setattr("flyby.hla_typing.iter_bam_region_sequences", lambda *args, **kw: iter(reads))
+    monkeypatch.setattr("flyby.hla.iter_bam_region_sequences", lambda *args, **kw: iter(reads))
+    opts = dict(fasta=None, genome_build="GRCh38", backend="numpy")
+    counts, selected, _, _ = hla_from_alignments({"rna": "r"}, (), panel, **opts)
+    assert selected == panel and counts["rna"] == {"HLA-B*08:01": 100, "HLA-B*40:02": 5}
+    for label in ("tumor", "normal", "cells"):
+        _, selected, _, _ = hla_from_alignments({label: "a"}, (), panel, **opts)
+        assert selected == {"HLA-B*08:01": a}
+
+
+def test_single_difference_and_aliases_survive_reference_imbalance():
+    a, rare, _, _ = _panel().values()
+    # Deliberately put the two nearly identical sequences in different
+    # reporting families, with many alternatives for only one of them.
+    refs = {"HLA-B*08:01:01": a, "HLA-B*08:01:01:02Q": a, "HLA-B*15:01": rare}
+    for i in range(2, 34):
+        pos = 350 + i
+        alt = "T" if a[pos] != "T" else "A"
+        refs[f"HLA-B*08:01:{i:02}"] = a[:pos] + alt + a[pos + 1 :]
+    expected = {"HLA-B*08:01": a, "HLA-B*15:01": rare}
+    assert infer_hla_candidates([a, rare] * 60, refs, rna=True) == expected
+    # The short-read case has incomplete ends. Family representation should
+    # not override strong evidence just because a few terminal words are missing.
+    tiled = [s[j : j + 100] for s in (a, rare) for j in range(2, len(s) - 101, 10)] * 10
+    assert infer_hla_candidates(tiled, refs, rna=True) == expected
+    assert infer_hla_candidates([rare] * 60, refs, rna=True) == {"HLA-B*15:01": rare}
+    assert infer_hla_candidates([a] * 80 + [rare] * 3, refs, rna=True) == {"HLA-B*08:01": a}
+    # A genuine tie across names remains unresolved, regardless of panel order.
+    refs["HLA-B*27:05"] = rare
+    for panel in (refs, dict(reversed(refs.items()))):
+        assert infer_hla_candidates([a, rare] * 60, panel, rna=True) == {"HLA-B*08:01": a}
+
+
+def test_rna_uses_covered_synonymous_template_and_preserves_sparse_fallback():
+    refs = _panel()
+    a, expressed, _, b = refs.values()
+    assert infer_hla_candidates([expressed, b] * 40, refs, rna=True) == {
+        "HLA-B*08:01": expressed,
+        "HLA-B*40:02": b,
+    }
+    assert infer_hla_candidates([a[:200]] * 80, refs, rna=True) == infer_hla_candidates([a[:200]] * 80, refs)
+    assert infer_hla_candidates([a, b] * 3, refs, rna=True) == infer_hla_candidates([a, b] * 3, refs)
+    assert not infer_hla_candidates(["N" * len(a)] * 80, refs, rna=True)
+
+
+def test_incomplete_rna_coverage_keeps_partner_and_ambiguous_labels():
+    a, _, _, b = _panel().values()
+    # The missing ends force the incomplete-coverage search. Use more than
+    # 128 alternatives so a weak partner has to compete with close relatives.
+    refs = {"HLA-B*08:01": a, "HLA-B*40:02": b}
+    for pos in range(200, 360):
+        alt = "C" if a[pos] != "C" else "G"
+        refs[f"HLA-B*15:{pos}"] = a[:pos] + alt + a[pos + 1 :]
+    reads = [a[40:-40]] * 100 + [b[40:-40]] * 6
+    assert infer_hla_candidates(reads, refs, rna=True) == {"HLA-B*08:01": a, "HLA-B*40:02": b}
+    refs["HLA-B*27:05"] = b
+    assert infer_hla_candidates(reversed(reads), refs, rna=True) == {"HLA-B*08:01": a}

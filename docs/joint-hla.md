@@ -1,6 +1,6 @@
 # Comparing HLA evidence across verified runs
 
-Flyby 0.2.28 can compare provisional class I candidates across visits after
+Flyby can compare provisional class I candidates across visits after
 [patient identity checks](patient.md). This research feature is opt-in.
 It does not alter a supplied clinical genotype, make loss calls or pool
 tumor expression, copy number or clonal measurements.
@@ -62,7 +62,15 @@ alternatives, and specimen and visit identifiers.
    require a close normal alternative or a screened normal pair with
    reciprocal gain of at least three. Strong normal conflicts veto changes.
    Missing RNA or a tumor singleton cannot remove a normal allele.
-6. A joint tie or a proposed change without enough evidence yields
+   In 0.2.29 one additional rule can resolve a tied comparison. For an
+   ONT normal WGS singleton, the [ONT extension](hla-ranking.md#recheck-uncertain-calls)
+   must pass, the same pair must lead in normal Illumina WES from another
+   extraction, and no ranked representative may call a name outside it.
+   The pair must also share or win first place in the combined scores.
+   Read `basis: ont_wes_extension`, `screened_anchor` and `confirming_normals`
+   on these refinements. They stay in `review_loci` even when refined.
+   See [paired ONT and exome evidence](evidence-cycle.md#paired-ont-and-exome-evidence).
+6. An unresolved joint tie or a proposed change without enough evidence yields
    `unresolved` and empty joint calls. Read `normal_calls` separately.
    `normal_only` and `single` retain provisional normal evidence. A
    `corroborated` pair agrees with another independent run. A `refined`

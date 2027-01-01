@@ -38,6 +38,10 @@ def validate(path, row):
     with pysam.AlignmentFile(path) as src:
         if not src.has_index() or src.mapped != int(row["mapped"]):
             raise ValueError(f"Missing index or unexpected mapped count at {path}")
+        if row.get("split") == "vienna":
+            groups = src.header.to_dict().get("RG", [])
+            if not groups or any(g.get("SM") != row["donor"] or g.get("PL") != "ONT" for g in groups):
+                raise ValueError(f"Check the Vienna sample and platform at {path}")
         chrom = "chr6" if "chr6" in src.references else "6"
         if src.get_reference_length(chrom) != size:
             raise ValueError(f"Unexpected assembly at {path}")
@@ -50,13 +54,16 @@ def prepare(path, row, reference):
         return
     rna = row["assay"] == "rna"
     wgs = row["assay"] == "wgs"
-    if wgs and reference is None:
+    vienna = row.get("split") == "vienna"
+    if (wgs or vienna) and reference is None:
         raise ValueError("Supply the GRCh38 CRAM reference with --reference")
     host = "giab" if row["donor"] == "HG002" else "1000genomes"
     if row.get("split") == "long":
         host = "1000g-ont"
     url = (GEUVADIS if rna else f"https://{host}.s3.amazonaws.com/") + row["source"]
-    opts = ["-T", str(reference.resolve())] if wgs else []
+    if vienna:
+        url = "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1KG_ONT_VIENNA/hg38/" + row["source"]
+    opts = ["-T", str(reference.resolve())] if wgs or vienna else []
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         dest = Path(tmp).resolve() / path.name
         # A BED file avoids treating colons inside HLA contig names as coordinates.

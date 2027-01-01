@@ -18,11 +18,8 @@ def _check_length(build: str, length: int, label: str) -> None:
         raise ValueError(f"Genome build differs from {build} for {label}")
 
 
-def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Variant], np.ndarray]:
-    """Space out common autosomal markers and keep the full MHC chromosome independent."""
-    validate_build(build)
-    if type(max_sites) is not int or max_sites < 1:
-        raise ValueError("Expected a positive SNP budget")
+def check_panel_build(path: str | Path, build: str) -> None:
+    """Check a recognized chromosome 1 length when present in a VCF header."""
     with open_text(path) as stream:
         for line in stream:
             if not line.startswith("##"):
@@ -31,6 +28,14 @@ def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Varia
                 fields = dict(v.split("=", 1) for v in line[10:].rstrip(">\r\n").split(",") if "=" in v)
                 if fields.get("ID") in ("1", "chr1") and "length" in fields:
                     _check_length(build, int(fields["length"]), Path(path).name)
+
+
+def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Variant], np.ndarray]:
+    """Space out common autosomal markers and keep the full MHC chromosome independent."""
+    validate_build(build)
+    if type(max_sites) is not int or max_sites < 1:
+        raise ValueError("Expected a positive SNP budget")
+    check_panel_build(path, build)
     loci: dict[tuple[str, int], tuple[str, str, float] | None] = {}
     for chrom, pos, ref, alt, info in _germline_records(path):
         if chrom not in AUTOSOMES or chrom == "chr6":

@@ -97,7 +97,7 @@ interpretation as probabilities of identity or kinship.
 |---|---|
 | `match` | At least 100 shared sites, a log10 ratio of at least 6 against unrelated and at least 2 against both relative models, with no contradictory flags. |
 | `conflict` | Evidence against a shared source. The unrelated model wins by at least 6 log10 units or at least three opposite sites exceed 5% of the overlap, unless a relative model triggers review. |
-| `review` | A relative model beats both shared and unrelated by at least 2 log10 units, or a potential mixture pattern prevents clearance. The flags describe model evidence. They cannot establish a family relationship or contamination fraction. |
+| `review` | A relative model beats both shared and unrelated by at least 2 log10 units, or a potential mixture pattern prevents clearance. The flags describe model evidence. See the directional DNA screen below for the subset eligible for a mixture estimate. |
 | `insufficient` | Too little overlap, low genotype diversity or no decisive evidence. A conflict can still be detected at 50–99 sites. |
 
 Below 50 sites, below four chromosomes or with fewer than three sites in
@@ -155,3 +155,89 @@ The simulation uses independently sampled genotypes, binomial counts,
 Poisson depth and simplified dropout. It does not simulate alignment,
 ancestry structure, linkage or realistic tumor copy-number segments.
 These controlled checks do not measure clinical sensitivity or specificity.
+
+## Directional DNA mixture screening
+
+Each pair now includes `mixtures`. An empty list means no eligible direction.
+A separate normal DNA run anchors each estimate. An eligible normal pair
+can have two directions. RNA, shared aliquots, extractions or libraries,
+conflicts, suspected relatives and insufficient identity evidence are
+excluded. The numerical screen can still run when the earlier minor-allele
+excess flag alone requires review. It can put a pair into review and can
+never clear a flagged pair.
+
+For each direction, require depth at least 20 on both sides, at most
+2% minor observations in the anchor, at least 50 usable sites on at least
+four chromosomes and five or more each with REF and ALT majorities in the
+anchor. Model the target discordant counts as a mixture with one unrelated
+contributor. At a REF anchor use the panel ALT frequency, and at an ALT
+anchor use its complement. Average over zero, one and two discordant
+copies with Hardy–Weinberg weights. For fraction f, dosage g and error e
+the expected discordant fraction is e + (1 − 2e)fg/2. Cap effective depth
+at 100 and add a 1% flat outlier component. Profile a background error
+grid and a separately fitted constant error against mixture fractions from
+0 through 30% at one percentage point intervals.
+
+A log10 likelihood gain of at least 3 over the fitted zero-mixture model
+and recurrent evidence on at least three chromosomes trigger
+`dna_mixture_signal`. Recurrence requires three or more discordant reads at
+up to 40% of depth. `possible_mixture` gives the best grid fraction and the
+range within a factor of ten of the best likelihood. This is a model
+support range without calibrated coverage. `at_upper_limit` flags a
+boundary fit and withholds the fraction. `no_clear_signal` and
+`insufficient` also give null fractions. None establishes a clean library.
+Biased capture, mapping errors, a mixed anchor, related contributors and
+different allele frequencies can mislead the model. Tumor material from
+the same person requires separate evidence.
+
+## Track supplied tumor SNVs across visits
+
+Add fields like these to an existing tumor DNA run in the
+[manifest](../examples/patient.yaml). A date later than the alignment
+availability keeps future marker discovery out of earlier comparisons.
+
+```yaml
+somatic_vcf: example/R02.somatic.vcf.gz
+somatic_available_day: 12
+```
+
+```sh
+flyby patient --manifest patient.yaml --sites-vcf panel.vcf.gz \
+    --track-somatic --as-of-day 42 -o tracked.json.gz
+```
+
+Python accepts `track_somatic=True`. After identity checks, Flyby reads
+available VCFs relative to the manifest. Supply preselected tumor markers
+on the same build. Only PASS or unfiltered biallelic A/C/G/T SNVs on
+autosomes and X enter the union. Genotype columns are ignored. A conflicting
+REF at the same position is an error. Verify the assembly yourself.
+Each distinct marker is recounted in every included alignment, including
+RNA and normals. Large marker sets can be slow on CRAM. The report
+contains sensitive coordinates and counts. Use appropriate access controls.
+
+- `somatic.status` is `blocked_identity`, `no_markers` or `observed`.
+  A blocked analysis never opens the marker files.
+- `markers` gives declaring run IDs and per-run reference-plus-alternate
+  depth, ALT count and fraction. At least three ALT reads at depth 15
+  or greater are `supported`. Other positive counts are `trace`. Absent
+  coverage gives `uncovered` and a null fraction. Zero ALT counts at depth
+  1–58 give `low_power`. At depth 59 or above they give `zero_below_5pct`
+  because the chance of zero successes under independent 5% sampling is
+  below 0.05. This bound depends on unbiased independent observations.
+- `tumor_dna_pairs` compares runs from different tumor specimens. It
+  requires measured normal DNA at depth 15 or more, no measured normal
+  at 10% ALT or higher and fewer than two ALT reads in every normal DNA
+  library. `left_only` and `right_only` require support on one side and
+  a well-covered zero on the other. If the other side has weak signal
+  or inadequate coverage, see `inconclusive_other`. Inspect specimen IDs
+  and visit days for chronology. Left and right follow manifest order.
+- `normal_checks` applies the existing paired-sample screen separately to
+  each tumor and normal DNA run. Trace signal and the normal-to-tumor
+  signal ratio can prompt review for carryover. The ratio depends on
+  allele balance, purity and coverage. It cannot identify the source of
+  carryover or measure an unrelated donor fraction.
+
+Repeated assays remain separate observations. RNA silence, insufficient
+coverage, purity differences and copy-number changes can all affect apparent
+disagreement. These summaries do not establish mutation loss or assign
+lesion identity. See the [checks and limitations](evidence-cycle.md#patient-checks).

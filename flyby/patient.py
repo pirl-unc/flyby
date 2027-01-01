@@ -12,6 +12,7 @@ import yaml
 
 from .common import open_text, validate_build
 from .fingerprint import compare_fingerprints, fingerprint, load_panel
+from .mixture import screen_pair
 from .version import __version__
 
 
@@ -106,6 +107,16 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
         available = run.get("available_day", day)
         if type(available) is not int or available < day:
             raise ValueError(f"Invalid available_day for {key}")
+        if "somatic_vcf" in run or "somatic_available_day" in run:
+            _text(run, "somatic_vcf")
+            if sample["role"] != "tumor" or run["assay"] == "RNA":
+                raise ValueError(f"Somatic markers require a tumor DNA run: {key}")
+            reported = run.get("somatic_available_day", available)
+            if type(reported) is not int or reported < available:
+                raise ValueError(f"Invalid somatic_available_day for {key}")
+            if as_of_day is not None and reported > as_of_day:
+                run.pop("somatic_vcf")
+                run.pop("somatic_available_day", None)
         for field, parent in (
             ("aliquot", ("specimen",)),
             ("extraction", ("aliquot",)),
@@ -144,6 +155,7 @@ def profile_patient(
     reference_filename: str | Path | None = None,
     as_of_day: int | None = None,
     joint_hla: bool = False,
+    track_somatic: bool = False,
     genomic_hla_fasta: str | Path | None = None,
     coding_hla_fasta: str | Path | None = None,
 ) -> dict:
@@ -206,7 +218,12 @@ def profile_patient(
             left_imbalance=imbalanced[left],
             right_imbalance=imbalanced[right],
         )
-        pairs.append(dict(left=left, right=right, shared_material=dependency, **stats))
+        pair: dict = dict(left=left, right=right, shared_material=dependency, **stats)
+        pair["mixtures"] = screen_pair(pair, runs, roles, evidence, sites, af)
+        if any(x["status"] in ("possible_mixture", "at_upper_limit") for x in pair["mixtures"]):
+            pair["flags"].append("dna_mixture_signal")
+            pair["status"] = "review"
+        pairs.append(pair)
     statuses = Counter(p["status"] for p in pairs)
     result = dict(
         schema="flyby-patient-qc-v1",
@@ -218,6 +235,10 @@ def profile_patient(
         status_counts=dict(statuses),
         review_required=not pairs or statuses["match"] != len(pairs),
     )
+    if track_somatic:
+        from .trajectories import track_markers
+
+        result["somatic"] = track_markers(result, runs, root, reference_filename)
     if joint_hla:
         from .hla_joint import joint_hla as type_joint
 

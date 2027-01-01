@@ -388,3 +388,57 @@ read. Long reads use the [capture simulator](hla_capture.py) and remain
 separate from combination. These error settings are not platform models.
 The combination retained an already correct WES anchor. This result alone
 cannot establish a benefit over normal DNA.
+
+## Selective realignment and ONT comparisons
+
+See [results and limitations](../docs/evidence-cycle.md#results-in-0229).
+Use a checkout with samtools, `flyby[realign]`, the GRCh38 full analysis
+reference and a new output directory per call step. The comparison uses
+the same independent [1000 Genomes typing](https://doi.org/10.1371/journal.pone.0097282)
+and IPD 3.65.0 as ranked validation. No typing file is opened during calls.
+
+**HLA-B.** For the [55 additional exomes](hla_realign.tsv), exclude
+documented families from geuvadis, hla_assays, hla_exomes, hla_validation
+and hla_b. Require a resolved B label, pedigree entry and high-coverage
+genome availability, then retain one per family ordered by SHA-256 of
+`flyby-29` plus donor ID. Use the phase 3 exome alignment. Add
+`--development` to all three steps with a different output directory
+to repeat the comparison on the earlier 156 exomes.
+
+```sh
+data=out/validation
+python -m benchmarks.hla_realign prepare "$data" out/check-b
+python -m benchmarks.hla_realign call "$data" out/check-b
+python -m benchmarks.hla_realign score "$data" out/check-b
+```
+
+**ONT.** Use the [Vienna collection](https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1KG_ONT_VIENNA/),
+described by [Schloissnig, Pani et al.](https://doi.org/10.1038/s41586-025-09290-7)
+and in the [project preprint](https://doi.org/10.1101/2024.04.18.590093).
+The [45-donor set](hla_vienna.tsv) excludes the earlier families and
+the 55 new exomes. Require at least one labeled locus and take the first
+eligible donor per family in lexical order. The [matched set](hla_vienna_matched.tsv)
+instead requires a prior exome and excludes previous long-read donors.
+The paired benchmark reuses registered exomes with known donor IDs. It
+calls the joint decision function directly. The previous rule is replayed
+with an unspecified WGS platform to disable the ONT-specific branch.
+The reported gains and losses use ONT alone as the comparator.
+
+```sh
+data=out/validation
+ref=/path/to/GRCh38_full_analysis_set_plus_decoy_hla.fa
+python -m benchmarks.hla_validation prepare "$data" --split vienna --reference "$ref"
+python -m benchmarks.hla_validation call "$data" out/vienna --split vienna
+python -m benchmarks.hla_validation score "$data" out/vienna --split vienna
+python -m benchmarks.hla_ont prepare "$data" out/paired --reference "$ref"
+python -m benchmarks.hla_ont call "$data" out/paired
+python -m benchmarks.hla_ont score "$data" out/paired
+```
+
+**Patient screening.** Run the following with no read files to reproduce
+the count-level DNA mixture experiment. The denominator includes samples
+that never reach the numerical fit.
+
+```sh
+python -m benchmarks.mixtures --sites 500 --depth 40 --repeats 500 --seed 250126
+```

@@ -11,18 +11,8 @@ from .variants import Variant
 UNRESOLVED_SAMPLE = "Tumor identity unresolved. Normal tissue, low purity and a copy-neutral tumor can look similar."
 
 
-def sample_qc(
-    variants: Sequence[Variant],
-    cn: CopyNumberResult | None,
-    purity: Purity,
-    rna: RnaContextResult | None,
-    *,
-    preservation: str,
-    reads: dict[str, Any],
-    sv_events: Sequence[SvEvent] = (),
-    tumor_cluster: str | None = None,
-) -> tuple[dict[str, Any], list[str]]:
-    """Summarize evidence for a tumor and competing explanations. Never certify a sample benign."""
+def normal_signal(variants: Sequence[Variant]) -> tuple[dict[str, Any], list[str], list[Variant]]:
+    """Describe recurrent tumor alleles in a separately measured normal."""
     warnings = []
     paired = [v for v in variants if v.usable and (v.normal_depth or 0) >= 15 and v.normal_alt is not None]
     shared = [v for v in paired if (v.normal_vaf or 0) >= MAX_NORMAL_VAF]
@@ -42,6 +32,28 @@ def sample_qc(
         warnings.append(
             f"{len(shared)} variants have strong normal support. Check germline filtering and sample identity."
         )
+    return {
+        "paired_sites": len(paired),
+        "strong_normal_support": len(shared),
+        "trace_normal_sites": len(trace),
+        "leakage_sites_evaluated": len(private),
+        "normal_to_tumor_signal_ratio": leakage,
+    }, warnings, private
+
+
+def sample_qc(
+    variants: Sequence[Variant],
+    cn: CopyNumberResult | None,
+    purity: Purity,
+    rna: RnaContextResult | None,
+    *,
+    preservation: str,
+    reads: dict[str, Any],
+    sv_events: Sequence[SvEvent] = (),
+    tumor_cluster: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Summarize evidence for a tumor and competing explanations. Never certify a sample benign."""
+    normal_stats, warnings, private = normal_signal(variants)
     low = [v for v in variants if v.is_snv and v.vaf is not None and v.vaf < 0.1]
     damage = sum((v.ref, v.alt) in {("C", "T"), ("G", "A")} for v in low)
     if (preservation == "ffpe" and variants) or (len(low) >= 10 and damage / len(low) > 0.6):
@@ -96,7 +108,7 @@ def sample_qc(
         status = "multiple_tumor_signals"
     elif signals:
         status = "possible_tumor_signal"
-    elif enough_cn and not private and not sv_events and len(paired) == len(variants):
+    elif enough_cn and not private and not sv_events and normal_stats["paired_sites"] == len(variants):
         status = "no_clear_tumor_signal"
     elif sv_events or sum(v.usable and (v.normal_vaf or 0) < MAX_NORMAL_VAF for v in variants) >= 10:
         status = "unconfirmed_somatic_calls"
@@ -107,11 +119,7 @@ def sample_qc(
     return {
         "sample_assessment": status,
         "signals": signals,
-        "paired_sites": len(paired),
-        "strong_normal_support": len(shared),
-        "trace_normal_sites": len(trace),
-        "leakage_sites_evaluated": len(private),
-        "normal_to_tumor_signal_ratio": leakage,
+        **normal_stats,
         "low_vaf_snvs": len(low),
         "low_vaf_damage_pattern": damage,
         "altered_segments": len(altered),

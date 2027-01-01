@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 from .common import open_text, validate_build
 from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences
-from .hla_ranking import Ranking
+from .hla_ranking import Ranking, ont_extension
+from .hla_realign import MAX_PAIRS, recheck
 from .hla_typing import infer_hla_candidates, load_hla_panel
 
 GENES = ("HLA-A", "HLA-B", "HLA-C")
@@ -62,6 +63,8 @@ def rank_hla(
     reference_filename: str | Path | None = None,
     limit: int = 5,
     rescue: bool = False,
+    realign: bool = False,
+    extend_ont: bool = False,
     calibration: str | Path | None = None,
     genes: Iterable[str] = GENES,
 ) -> dict:
@@ -74,6 +77,12 @@ def rank_hla(
     genes = tuple(genes)
     if not genes or len(set(genes)) != len(genes) or not set(genes) <= set(GENES):
         raise ValueError("Choose distinct HLA-A, HLA-B or HLA-C loci")
+    if realign and ((assay, platform) != ("wes", "short") or "HLA-B" not in genes or rescue or calibration):
+        raise ValueError("Realignment requires short-read WES HLA-B without rescue or calibration")
+    if extend_ont and (assay, platform) != ("wgs", "ont"):
+        raise ValueError("The ONT extension requires ONT WGS")
+    if not 1 <= limit <= 25:
+        raise ValueError("Expected 1 to 25 ranked genotype sets")
     path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=assay != "rna")).resolve()
     stat = path.stat()
     digest = _digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
@@ -81,19 +90,24 @@ def rank_hla(
     method = dict(model=MODEL, build=genome_build, sha256=digest, rescue=rescue)
     loci = {}
     for gene in genes:
-        ranking = Ranking(limit=limit)
+        check = realign and gene == "HLA-B"
+        # Inspect one extra pair for truncation and two rejected pairs for ONT ties.
+        internal_limit = MAX_PAIRS + 1 if check else 2 if extend_ont else 1
+        ranking = Ranking(limit=max(limit, internal_limit))
         choices = {name: seq for name, seq in panel.items() if name.startswith(gene + "*")}
         if not choices:
             raise ValueError(f"Missing {gene} reference sequences")
-        seqs = iter_bam_region_sequences(
+        region = hla_region(gene, genome_build)
+        sequences = partial(
+            iter_bam_region_sequences,
             bam,
-            hla_region(gene, genome_build),
+            region,
             gene=gene,
             reference_filename=reference_filename,
             link_mates=assay == "wes",
         )
         calls = infer_hla_candidates(
-            seqs,
+            sequences(),
             choices,
             genomic=assay != "rna",
             rna=assay == "rna",
@@ -101,7 +115,18 @@ def rank_hla(
             ranking=ranking,
             rescue=rescue,
         )
-        loci[gene] = ranking.finish(calls)
+        locus = ranking.finish(calls)
+        if check:
+            # The second iterator is lazy. Only close calls reopen this region.
+            locus["realignment"] = recheck(locus, ranking.templates, choices, sequences())
+        if extend_ont:
+            proposed = ont_extension(locus)
+            locus["ont_extension"] = dict(calls=proposed, changed=proposed != locus["calls"])
+        if ranking.limit > limit:
+            for field in ("alternatives", "screened"):
+                if field in locus:
+                    locus[field] = locus[field][:limit]
+        loci[gene] = locus
     report = dict(schema="flyby-hla-ranking-v1", method=method, assay=assay, platform=platform, loci=loci)
     if calibration is not None:
         with open_text(calibration) as src:

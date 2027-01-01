@@ -80,7 +80,16 @@ Check `review_required` and each pair's status. Add `--joint-hla` for
 pass identity screening. This opt-in report contains allele names. Inspect
 `joint_hla.review_loci` and each decision before using the result.
 
-See [ranked HLA alternatives and validation](docs/hla-ranking.md) and the [development plan](docs/hla-development.md).
+For DNA comparisons with an independent normal, check each pair's
+`mixtures` for directional evidence of unrelated DNA. Add a `somatic_vcf`
+to a tumor DNA run and use `--track-somatic` to distinguish shared SNVs,
+low coverage, trace signal and well-covered zero counts across visits.
+See [patient evidence](docs/patient.md#directional-dna-mixture-screening).
+
+For single-library [HLA ranking](docs/hla-ranking.md), try
+`--realign` for short-read WES HLA-B or `--extend-ont` for ONT genomes.
+Both retain the original calls and report experimental alternatives.
+See the [accuracy, runtime and limitations](docs/evidence-cycle.md#results-in-0229).
 
 ### Choose inputs
 
@@ -108,6 +117,7 @@ Install only the extras you need, for example `python -m pip install -e '.[bam,p
 | Extra | Purpose |
 |---|---|
 | `bam` | Pysam for indexed BAM, CB barcodes, pileups and FASTQ |
+| `realign` | Pysam and edlib for selective WES HLA-B realignment |
 | `rna` | Expanded Pirlygenes marker panels and Ensembl gene index |
 | `completion` | Shell completion via argcomplete |
 | `trufflepig` | Optional external RNA decomposition and reference-calibrated tumor content |

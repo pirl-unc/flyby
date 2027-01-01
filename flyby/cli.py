@@ -215,11 +215,16 @@ def build_parser() -> argparse.ArgumentParser:
     rank.add_argument("--hla-fasta", help="Genomic HLA panel for DNA or coding panel for RNA.")
     rank.add_argument("--limit", type=int, default=5, help="Sets per list per gene (1 to 25).")
     rank.add_argument("--rescue", action="store_true", help="Test the experimental short-read WES HLA-B support rule.")
+    rank.add_argument("--realign", action="store_true", help="Recheck close short-read WES HLA-B pairs with edlib.")
+    rank.add_argument("--extend-ont", action="store_true", help="Test a screened second allele on ONT WGS.")
     rank.add_argument("--calibration", help="Matched short-read WES reliability table.")
     rank.add_argument("-o", "--output", help="Write ranking JSON here (default stdout).")
     patient = sub.add_parser("patient", help="Check genetic agreement across a patient manifest.")
     patient.add_argument(
         "--joint-hla", action="store_true", help="Compare class I alternatives only after identity QC."
+    )
+    patient.add_argument(
+        "--track-somatic", action="store_true", help="Recount tumor DNA SNVs across identity-verified runs."
     )
     patient.add_argument("--genomic-hla-fasta", help="Optional genomic HLA FASTA for patient DNA.")
     patient.add_argument("--coding-hla-fasta", help="Optional coding HLA FASTA for patient RNA.")

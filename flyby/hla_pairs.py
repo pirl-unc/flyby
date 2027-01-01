@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
 
 import numpy as np
 
@@ -138,11 +139,13 @@ def _shortlist(
     wes: bool = False,
 ) -> np.ndarray:
     """Keep strong single hits and partners explaining the lead's residual evidence."""
-    fit = np.array([weight[x].sum() for x in indices])
+    # Cast one row at a time. NumPy gathers are faster with native indices,
+    # while storing the entire genomic index as intp would double its size.
+    fit = np.array([weight[np.asarray(x, dtype=np.intp)].sum() for x in indices])
     single = fit - 2 * cost + 2 * credit
     rest = weight.copy()
     rest[indices[int(np.argmax(single))]] = 0
-    extra = np.array([rest[x].sum() for x in indices])
+    extra = np.array([rest[np.asarray(x, dtype=np.intp)].sum() for x in indices])
     keep = np.zeros(len(indices), dtype=bool)
     for rank in (single, extra - cost + credit, hits - cost + credit, fit - cost):
         bound = min(96, len(rank))
@@ -167,6 +170,35 @@ def _shortlist(
     return np.flatnonzero(keep)
 
 
+@lru_cache(maxsize=8)
+def _families(panel: tuple[tuple[str, str], ...]) -> tuple[np.ndarray, np.ndarray]:
+    """Cache only fixed reference labels and sequence diversity, in input order."""
+    # Identical sequences with and without an expression suffix are
+    # distinguishable only to the unsuffixed two-field name.
+    families = [(normalize_allele(a)[0], seq) for a, seq in panel]
+    present = set(families)
+    labels = []
+    templates: dict[str, set[str]] = defaultdict(set)
+    sequences = []
+    for family, seq in families:
+        base = family.rstrip("NLSCAQ")
+        label = base if (base, seq) in present else family
+        upper = seq.upper()
+        labels.append(label)
+        templates[label].add(upper)
+        sequences.append(upper)
+    # Identical sequences receive equal credit across reporting names.
+    credits: dict[str, float] = {}
+    for variants in templates.values():
+        value = min(6.0, float(np.log2(len(variants))))
+        for seq in variants:
+            credits[seq] = max(credits.get(seq, 0.0), value)
+    names = np.array(labels)
+    diversity = np.array([credits[seq] for seq in sequences])
+    names.flags.writeable = diversity.flags.writeable = False
+    return names, diversity
+
+
 def read_pair(
     alleles: list[str],
     indices: tuple[np.ndarray, ...],
@@ -187,30 +219,11 @@ def read_pair(
     if typical < (500 if rna else 1500) or scale < (30 if rna else 5):
         return None
     solid = depth >= max(min_reads, 0.005 * scale)
-    hits = np.array([np.count_nonzero(solid[x]) for x in indices])
+    hits = np.array([np.count_nonzero(solid[np.asarray(x, dtype=np.intp)]) for x in indices])
     if hits.max() < typical * (0.75 if rna else 0.25):
         return None
     weight = np.sqrt(np.minimum(1, depth / scale)) * solid
-    # Identical sequences with and without an expression suffix are
-    # distinguishable only to the unsuffixed two-field name.
-    families_by_sequence = {(normalize_allele(a)[0], references[a]) for a in alleles}
-    labels = []
-    for a in alleles:
-        family = normalize_allele(a)[0]
-        base = family.rstrip("NLSCAQ")
-        labels.append(base if (base, references[a]) in families_by_sequence else family)
-    names = np.array(labels)
-    templates: dict[str, set[str]] = defaultdict(set)
-    for allele, family in zip(alleles, names, strict=True):
-        templates[family].add(references[allele].upper())
-    diversity = np.log2([len(templates[f]) for f in names]).clip(max=6)
-    # Give identical sequences the same preference before shortlisting,
-    # including when they have different reporting names.
-    credits: dict[str, float] = {}
-    for a, value in zip(alleles, diversity, strict=True):
-        seq = references[a].upper()
-        credits[seq] = max(credits.get(seq, 0.0), value)
-    diversity = np.array([credits[references[a].upper()] for a in alleles])
+    names, diversity = _families(tuple((a, references[a]) for a in alleles))
     # Genomic entries have different flanks and capture footprints. Only
     # compare completeness to a typical length for spliced coding sequences.
     cost = np.zeros(len(indices))
@@ -268,7 +281,10 @@ def read_pair(
         valid |= extra & (score >= score.diagonal().max() + 0.01)
     np.fill_diagonal(valid, True)
     if ranking is not None:
-        ranking.record(families, score, valid, reads, read_gain, words, word_gain, supported, typical, norm)
+        ranking.record(
+            families, score, valid, reads, read_gain, words, word_gain, supported, typical, norm,
+            templates=[alleles[i] for i in keep],
+        )
     score[~valid] = -np.inf
     left, right = np.nonzero(score >= score.max() - 1e-8)
     shared = {families[left[0]], families[right[0]]}

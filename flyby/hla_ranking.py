@@ -11,12 +11,15 @@ import numpy as np
 class Ranking:
     limit: int = 5
     report: dict = field(default_factory=dict)
+    templates: list[tuple[str, str]] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 1 <= self.limit <= 25:
             raise ValueError("Expected 1 to 25 ranked genotype sets")
 
-    def record(self, names, score, valid, reads, read_gain, words, word_gain, supported, typical, norm):
+    def record(
+        self, names, score, valid, reads, read_gain, words, word_gain, supported, typical, norm, *, templates=None
+    ):
         """Collapse synonymous template pairs *after* scoring, never before."""
         # Two-field identifiers are sorted once. Reduce all templates for
         # each unordered pair with vectorized sorting, including singletons.
@@ -33,6 +36,8 @@ class Ranking:
         order = np.argsort(-score[i, j], kind="stable")
         passing = order[valid[i[order], j[order]]]
         failed = order[~valid[i[order], j[order]]]
+        if templates is not None:
+            self.templates = [(templates[i[k]], templates[j[k]]) for k in passing[: self.limit]]
         lead = passing[0]
         best = score[i[lead], j[lead]]
         data = reads[i, j] / norm + 0.5 * words[i, j] / typical
@@ -79,3 +84,21 @@ class Ranking:
         else:
             status = "pair"
         return dict(status=status, calls=sorted(calls), confidence=None, **self.report)
+
+
+def ont_extension(ont: dict, wes: dict | None = None) -> list[str]:
+    """Compare the leading rejected pair with the singleton. Never change a pair."""
+    if ont["status"] != "single" or not ont.get("screened"):
+        return ont["calls"]
+    top = ont["screened"][0]
+    if len(ont["screened"]) > 1 and top["score"] - ont["screened"][1]["score"] <= 1e-8:
+        return ont["calls"]
+    gain = top["score"] - ont["alternatives"][0]["score"]
+    if not set(ont["calls"]) < set(top["alleles"]) or top["reciprocal_gain"] < 2:
+        return ont["calls"]
+    if wes is None:
+        if gain >= 0.10 and top["fragments"] >= ont["best_singleton_fragments"] + 2 and top["word_gain"] >= 50:
+            return top["alleles"]
+    elif wes["status"] == "pair" and wes["calls"] == top["alleles"] and gain > 0 and top["word_gain"] >= 21:
+        return top["alleles"]
+    return ont["calls"]

@@ -47,6 +47,42 @@ without a ranked result.
   null confidence. Matching those fields cannot guarantee transportability
   to another capture kit, disease state or population.
 
+## Recheck uncertain calls
+
+The two experimental checks in 0.2.29 preserve the baseline `calls`, `status`
+and ranked lists. Inspect the nested result before using a proposed change.
+Neither check supplies a calibrated probability. See the [evaluation](evidence-cycle.md#results-in-0229).
+
+```sh
+python -m pip install 'flyby[realign]'
+flyby rank-hla --bam exome.bam --assay wes --platform short --realign -o exome.json
+flyby rank-hla --bam genome.bam --assay wgs --platform ont --extend-ont -o genome.json
+```
+
+- `loci.HLA-B.realignment` reopens the WES interval only for two to ten
+  eligible pairs within 0.005 of the best score. It skips singletons and
+  larger ties. For each pair, use the best passing template combination
+  from the first search. Search both orientations on each reference by
+  infix edit distance capped at four per end. Up to three edits must leave
+  one of four non-overlapping seeds intact. Use each matching seed to
+  bound the search. As in the word index, N separates sequence stretches.
+  Exclude fragments with more than two stretches or one shorter than 35
+  bases. Both ends must fit the same template. This does not model insert
+  size or base quality. A fragment counts only when one pair explains it
+  within two edits and some other pair fits worse. Charge up to two excess
+  edits per fragment per pair. A margin of at least two over the runner-up
+  yields `agrees` or `revised`, otherwise `inconclusive`. Even one informative
+  fragment can be decisive. The nested list reports the full small set
+  regardless of the displayed baseline limit. Do not combine this option
+  with `--rescue` or calibration.
+- `ont_extension` is available at each locus for ONT WGS. A singleton can
+  gain a second allele only if the unique leading rejected pair contains
+  the original name, adds 0.10 score, explains two additional weighted
+  fragments over the best singleton and adds at least 50 weighted words
+  and two reciprocal fragments. The nested `changed` field flags the
+  proposal. The alternative is visible even when `--limit 1` is used.
+  The separate [joint rule](joint-hla.md) requires another normal assay.
+
 ## Independent checks
 
 We froze scoring and cohort membership before examining evaluation

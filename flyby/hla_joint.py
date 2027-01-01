@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from .hla_rank import GENES, rank_hla
+from .hla_ranking import ont_extension
 
 
 def _source(run):
@@ -28,6 +30,34 @@ def _representatives(runs):
         measured.add(group)
         selected[key] = run
     return selected
+
+
+def _confirmed_extension(runs, usable, anchor):
+    """An ONT singleton can gain a partner with independent normal short-read WES."""
+    source = runs[anchor]
+    if source["assay"] != "WGS" or _platform(source.get("platform", "")) != "ont":
+        return None
+    original = usable[anchor]
+    pair = ont_extension(original)
+    if pair == original["calls"]:
+        return None
+    confirmations = []
+    for key, locus in usable.items():
+        run = runs[key]
+        # Do not resolve disagreement between informative libraries.
+        if locus["calls"] and not set(locus["calls"]) <= set(pair):
+            return None
+        if (
+            _source(run) == "normal"
+            and run["assay"] == "WES"
+            and _platform(run.get("platform", "")) == "short"
+            and source["extraction"] != run["extraction"]
+            and ont_extension(original, locus) == pair
+        ):
+            confirmations.append(key)
+    if confirmations:
+        return pair, sorted(confirmations)
+    return None
 
 
 def _decide(runs, loci):
@@ -84,6 +114,20 @@ def _decide(runs, loci):
         )
         for pair in ordered[:5]
     ]
+    if extension := _confirmed_extension(runs, usable, anchor):
+        pair, confirmations = extension
+        # The screened pair did not receive a vote from the anchor. Show
+        # why a tied independent comparison can now be resolved.
+        if totals[tuple(pair)] >= totals[ordered[0]] - 1e-8:
+            return dict(
+                result,
+                status="refined",
+                calls=pair,
+                changed=True,
+                basis="ont_wes_extension",
+                confirming_normals=confirmations,
+                screened_anchor=original["screened"][0],
+            )
     proposed = ordered[0]
     if len(ordered) > 1 and totals[proposed] - totals[ordered[1]] < 1e-8:
         return dict(result, status="unresolved", calls=[])
@@ -128,7 +172,11 @@ def _combine(runs, rankings):
         results[gene] = decision
     return dict(
         status="provisional",
-        review_loci=[g for g, d in results.items() if d["status"] not in ("corroborated", "refined")],
+        review_loci=[
+            g
+            for g, d in results.items()
+            if d["status"] not in ("corroborated", "refined") or d.get("basis") == "ont_wes_extension"
+        ],
         representatives=sorted(representatives),
         excluded_replicates=sorted(set(runs) - set(representatives)),
         loci=results,
@@ -137,7 +185,7 @@ def _combine(runs, rankings):
 
 def _platform(value):
     name = value.lower()
-    if "ont" in name or "nanopore" in name:
+    if re.search(r"(?<![a-z])ont(?![a-z])", name) or "nanopore" in name:
         return "ont"
     if "hifi" in name:
         return "hifi"

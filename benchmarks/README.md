@@ -350,3 +350,41 @@ This experiment runs all three lengths so that results from each can
 be compared on identical fragments. The 15- and 31-base arms return no
 call if linked scoring is unavailable. The 21-base arm uses standard
 discovery including its sparse fallback. See [results](../docs/hla-ranking.md#hla-b-using-alternative-word-lengths).
+
+## Joint HLA checks
+
+Prepare matched WGS, WES and RNA slices with genomic and coding FASTAs
+as above. The [comparison](../docs/joint-hla.md) tests the scoring function
+on known links without running patient QC. Independent full alignments
+are required for identity checks. The rare stress test uses the same
+FASTA files and the pinned CIWD table from ranked validation.
+
+```sh
+python -m benchmarks.hla_joint call out/assays out/matched-ranks
+python -m benchmarks.hla_joint score out/assays out/matched-ranks
+python -m benchmarks.hla_rare out/assays out/validation/ciwd.csv --seed 769 --pairs 10
+```
+
+The simulation samples 10 distinct worldwide R and C two-field names per
+gene from the [CIWD table](https://github.com/nmdp-bioinformatics/CIWD/tree/3c12d4f884219ba6fb77b93a43b65492e3a6ee35)
+and chooses a matching full-length template for each. It simulates three
+libraries for each pair using one normal exome, tumor genomic reads and
+unequal RNA abundance. Both DNA libraries have balanced alleles. There is
+no simulated clonal loss, mapping bias, sample mixture or relatedness.
+The same source sequences remain in the full reference. These are
+software checks, not independent sequencing data.
+
+| Input | R name recovered | C name recovered | Both exact |
+|---|---:|---:|---:|
+| WES, 300 error-free 2×100 fragments per allele near coding anchors | 30/30 | 30/30 | 30/30 |
+| Genomic, 500 single 100-base reads per allele | 22/30 | 28/30 | 22/30 |
+| RNA, 200 R and 600 C reads | 23/30 | 30/30 | 23/30 |
+| Combination anchored at WES | 30/30 | 30/30 | 30/30 |
+| 40 long capture reads per allele, 0.1% simulated error | 30/30 | 30/30 | 30/30 |
+| 40 long capture reads per allele, 5% simulated error | 29/30 | 30/30 | 29/30 |
+
+Short genomic and RNA reads have a 20% chance of one substitution per
+read. Long reads use the [capture simulator](hla_capture.py) and remain
+separate from combination. These error settings are not platform models.
+The combination retained an already correct WES anchor. This result alone
+cannot establish a benefit over normal DNA.

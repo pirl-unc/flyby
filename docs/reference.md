@@ -18,7 +18,7 @@ Run `flyby` for a command index. For Bash completion, install `flyby[completion]
 | `flyby rank-hla` | [Blind class I alternatives](hla-ranking.md) from one alignment | Ranked HLA JSON |
 | `flyby cells` | Cell counts, optional reference and barcode evidence | Directory with cell tables and report |
 | `flyby qc` | Reads or other specimen evidence | QC JSON |
-| `flyby patient` | [Patient manifest](patient.md) and common marker VCF | Pairwise identity QC JSON |
+| `flyby patient` | [Patient manifest](patient.md) and common marker VCF | Pairwise identity QC JSON and optional [joint HLA evidence](joint-hla.md) |
 
 Commands print a summary or the requested document when no file is given. Use `--quiet` to suppress stdout for single-specimen commands. `flyby COMMAND --help` lists flags and numerical defaults. Use `--no-scan-depth` to skip automatic BAM depth extraction and `--no-fit-mutations` to skip cluster fitting in a full run. The qc, rna and hla commands skip untargeted coverage scans unless explicitly requested with `--scan-depth` or needed for germline evidence. The original `--output-dir`, `--output-tsv` and `--output-json` aliases work for their corresponding output types.
 

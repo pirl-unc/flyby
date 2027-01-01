@@ -287,8 +287,35 @@ def alignment_regions(names: Sequence[str], region: str, *, gene: str | None = N
     return regions
 
 
+class _Mates:
+    """Link primary mates within one locus and read group for blind exome typing."""
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple[str, str, int, int, int], str] = {}
+
+    def add(self, seq: str, name: str, group: str, flag: int, pos: int, mate: int) -> str | None:
+        end = flag & 0xC0
+        if not flag & 1 or flag & 8 or end not in (64, 128) or mate < 0 or not name or name == "*":
+            return seq
+        key = (group, name, end, pos, mate)
+        partner = self.pending.pop((group, name, end ^ 0xC0, mate, pos), None)
+        if partner is not None:
+            # An N breaks every boundary word. The two ends contribute one
+            # compatibility vote and overlapping words count once.
+            return partner + "N" + seq if end == 128 else seq + "N" + partner
+        if key in self.pending:
+            return seq
+        self.pending[key] = seq
+        return None
+
+
 def iter_bam_region_sequences(
-    bam_path: str | Path, region: str, *, reference_filename: str | Path | None = None, gene: str | None = None
+    bam_path: str | Path,
+    region: str,
+    *,
+    reference_filename: str | Path | None = None,
+    gene: str | None = None,
+    link_mates: bool = False,
 ) -> Iterable[str]:
     """Stream primary read sequences overlapping region via pysam or samtools."""
     try:
@@ -314,17 +341,44 @@ def iter_bam_region_sequences(
                 capture_output=True,
                 text=True,
             )
+            mates = _Mates() if link_mates else None
             for line in proc.stdout.splitlines():
                 cols = line.split("\t")
-                if len(cols) >= 10 and cols[9] != "*":
+                if len(cols) < 10 or cols[9] == "*":
+                    continue
+                if mates is None or cols[6] not in ("=", cols[2]):
                     yield cols[9]
+                    continue
+                group = next((tag[5:] for tag in cols[11:] if tag.startswith("RG:Z:")), "")
+                hit = mates.add(cols[9], cols[0], group, int(cols[1]), int(cols[3]) - 1, int(cols[7]) - 1)
+                if hit is not None:
+                    yield hit
+            if mates is not None:
+                yield from mates.pending.values()
         return
     with bam:
         for reg in alignment_regions(bam.references, region, gene=gene):
             records = bam.fetch(contig=reg) if reg.startswith("HLA-") else bam.fetch(region=reg)
+            mates = _Mates() if link_mates else None
             for read in records:
-                if not read.flag & 0xF04 and read.query_sequence:
+                if read.flag & 0xF04 or not read.query_sequence:
+                    continue
+                if mates is None or read.next_reference_id != read.reference_id:
                     yield read.query_sequence
+                    continue
+                group = read.get_tag("RG") if read.has_tag("RG") else ""
+                hit = mates.add(
+                    read.query_sequence,
+                    read.query_name,
+                    group,
+                    read.flag,
+                    read.reference_start,
+                    read.next_reference_start,
+                )
+                if hit is not None:
+                    yield hit
+            if mates is not None:
+                yield from mates.pending.values()
 
 
 def hla_region(gene: str, genome_build: str, gene_intervals: GeneIntervals | None = None) -> str:

@@ -355,6 +355,7 @@ def infer_hla_candidates(
     k: int = 21,
     rna: bool = False,
     genomic: bool = False,
+    wes: bool = False,
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
@@ -362,8 +363,10 @@ def infer_hla_candidates(
     higher resolution retain the shared name and one best-scoring template.
     At the default word length pass rna=True for coding sequences, or
     genomic=True for genomic sequences, to consider read linkage at a
-    single class I locus. One match never establishes homozygosity.
+    single class I locus. Use wes=True for exome capture. One match never
+    establishes homozygosity.
     """
+    genomic = genomic or wes
     if rna and genomic:
         raise ValueError("Choose a coding RNA panel or a genomic DNA panel")
     if min_reads < 1 or not 1 <= k <= 31:
@@ -391,7 +394,15 @@ def infer_hla_candidates(
         if not active.size:
             return {}
         pair = read_pair(
-            alleles, indices, levels, float(np.quantile(active, 0.95)), min_reads, signatures, references, rna=rna
+            alleles,
+            indices,
+            levels,
+            float(np.quantile(active, 0.95)),
+            min_reads,
+            signatures,
+            references,
+            rna=rna,
+            wes=wes,
         )
         if pair is not None:
             return {a: references[seq] for a, seq in sorted(pair.items())}
@@ -469,6 +480,7 @@ def hla_from_alignments(
     reference_filename: str | Path | None = None,
     min_reads: int = 3,
     include_class_ii: bool = False,
+    wes: bool = False,
 ) -> tuple[dict[str, dict[str, int]], dict[str, str], list[str], str]:
     """Collect per-locus counts, using genomic and spliced references by assay."""
     validate_build(genome_build)
@@ -480,9 +492,13 @@ def hla_from_alignments(
         if not requested or _wanted(full, family, requested):
             given[full] = seq
 
-    def reads(path, gene):
+    def reads(path, gene, *, fragments=False):
         return iter_bam_region_sequences(
-            path, hla_region(gene, genome_build, gene_intervals), reference_filename=reference_filename, gene=gene
+            path,
+            hla_region(gene, genome_build, gene_intervals),
+            reference_filename=reference_filename,
+            gene=gene,
+            link_mates=fragments,
         )
 
     genes = {normalize_allele(a)[1] for a in (requested or given)} or (
@@ -527,12 +543,18 @@ def hla_from_alignments(
                 if any(a.startswith(gene + "*") for a in selected):
                     continue
                 choices = {a: s for a, s in panel.items() if a.startswith(gene + "*")}
-                seqs = iter(reads(path, gene))
+                capture = wes and genomic and gene in CLASS_I
+                seqs = iter(reads(path, gene, fragments=capture))
                 first = next(seqs, None)
                 if first is None or not choices:
                     continue
                 inferred = infer_hla_candidates(
-                    chain((first,), seqs), choices, min_reads=min_reads, rna=label == "rna", genomic=genomic
+                    chain((first,), seqs),
+                    choices,
+                    min_reads=min_reads,
+                    rna=label == "rna",
+                    genomic=genomic,
+                    wes=capture,
                 )
                 if inferred:
                     selected.update(inferred)

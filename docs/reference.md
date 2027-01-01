@@ -41,7 +41,7 @@ Screens retain preliminary CN, patient, sample, build, typed alleles, measured a
 
 ## Blind HLA typing from DNA and RNA
 
-When HLA typing is absent, Flyby 0.2.22 uses read linkage and depth to
+When HLA typing is absent, Flyby uses read linkage and depth to
 search one class I locus at a time. It uses genomic templates for WES and
 WGS and spliced templates for bulk RNA. The same search accepts short and
 long reads. It uses the sequence of primary reads on locus-specific HLA
@@ -52,7 +52,9 @@ It does not vote across assays.
 
 For the Python sequence interface, pass one locus and use
 `infer_hla_candidates(reads, references, genomic=True)` for genomic
-templates or `rna=True` for coding sequences. The default direct interface,
+templates, `wes=True` for exome capture or `rna=True` for coding sequences.
+In 0.2.24, `--assay wes` also [links primary mates](hla-wes.md) for blind
+class I discovery from alignments. Direct sequence input lacks mate metadata. The default direct interface,
 cell-only discovery, class II, sparse coverage and nondefault word lengths
 retain their previous scoring paths. Supplied genotypes bypass discovery.
 Read the [accuracy results and limitations](hla-assays.md) before using a

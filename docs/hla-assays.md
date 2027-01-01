@@ -1,5 +1,8 @@
 # Blind class I HLA typing across DNA and RNA in Flyby 0.2.22
 
+> See the [0.2.24 exome evaluation](hla-wes.md) for updated WES results,
+> including 32 additional donors and a direct caller comparison.
+
 Flyby recovered **52 of 64 expected alleles from exomes, 56 from genomes and
 60 from RNA** in 12 additional donors. The corresponding 0.2.21 results were
 16, 22 and 54. Only four donors had the entire HLA-A, B and C genotype

@@ -129,6 +129,8 @@ def _shortlist(
     weight: np.ndarray,
     cost: np.ndarray,
     credit: np.ndarray,
+    *,
+    wes: bool = False,
 ) -> np.ndarray:
     """Keep strong single hits and partners explaining the lead's residual evidence."""
     fit = np.array([weight[x].sum() for x in indices])
@@ -139,7 +141,13 @@ def _shortlist(
     keep = np.zeros(len(indices), dtype=bool)
     for rank in (single, extra - cost + credit, hits - cost + credit, fit - cost):
         bound = min(96, len(rank))
-        keep |= rank >= np.partition(rank, -bound)[-bound]
+        cutoff = np.partition(rank, -bound)[-bound]
+        offer = rank >= cutoff
+        # No residual coverage can tie thousands of exome entries. Keep
+        # stronger hits and omit the whole boundary tie for this ranking.
+        if wes and np.count_nonzero(offer) > 4 * bound:
+            offer = rank > cutoff
+        keep |= offer
     # A shorter record can have every word supported and still rank
     # behind thousands of records sharing extra flanking sequence.
     # Reserve places for fractional coverage and residual evidence with
@@ -149,6 +157,8 @@ def _shortlist(
         offer = rank >= np.partition(rank, -bound)[-bound]
         if np.count_nonzero(offer) <= 192:
             keep |= offer
+    if not keep.any():
+        return np.arange(len(indices))
     return np.flatnonzero(keep)
 
 
@@ -162,6 +172,7 @@ def read_pair(
     references: Mapping[str, str],
     *,
     rna: bool,
+    wes: bool = False,
 ) -> dict[str, str] | None:
     """Rank one or two templates. None requests the original sparse-data path."""
     sizes = np.array([len(x) for x in indices])
@@ -198,7 +209,7 @@ def read_pair(
     cost = np.zeros(len(indices))
     if rna:
         cost = 0.5 * (np.maximum(sizes, typical) - hits) + np.maximum(0, sizes - typical)
-    keep = _shortlist(indices, hits, sizes, weight, cost, diversity * (4 if rna else 9))
+    keep = _shortlist(indices, hits, sizes, weight, cost, diversity * (4 if rna else 9), wes=wes)
     # A large boundary tie gives an uninformative shortlist. Fall back
     # to the compact bitset scorer instead of building an unbounded matrix.
     if len(keep) > 768:
@@ -226,16 +237,19 @@ def read_pair(
         adjust += diversity[keep] * (0.008 if rna else 0.004)
     score = reads / norm + 0.5 * words / typical + adjust[:, None] + adjust[None, :]
     families = names[keep]
-    # A weak partner is credible in RNA. Require more support for a
-    # second genomic haplotype, especially with few independent differences.
+    # Compare with the best singleton as well as each pair member.
+    # Two inferior partial templates can otherwise appear to improve.
     fraction = 0.02 if rna or clean else 0.10
-    # Compare to the best single explanation too. Comparing only with
-    # either member can promote a pair of inferior partial templates.
-    valid = (families[:, None] != families[None, :]) & (word_gain >= 8)
-    valid &= reads >= norm + max(min_reads, fraction * norm) - 1e-8
-    # For close RNA relatives, require independent read support or
-    # reciprocal evidence spanning the differing sequence.
-    valid &= (word_gain >= 100) | (read_gain >= 0.10 * norm) | clean
+    supported = reads >= norm + max(min_reads, fraction * norm) - 1e-8
+    supported &= (word_gain >= 100) | (read_gain >= 0.10 * norm) | clean
+    if wes and not clean:
+        # Captured shared exons inflate total depth. Allow smaller gains
+        # for pairs with a word length of new sequence and reciprocal
+        # fragment counts above the square root of singleton support.
+        supported |= (
+            (reads >= norm + max(min_reads, 0.02 * norm) - 1e-8) & (word_gain >= 21) & (read_gain >= np.sqrt(norm))
+        )
+    valid = (families[:, None] != families[None, :]) & (word_gain >= 8) & supported
     valid &= score >= score.diagonal().max() + 0.02
     np.fill_diagonal(valid, True)
     score[~valid] = -np.inf

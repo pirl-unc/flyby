@@ -97,7 +97,7 @@ Install only the extras you need, for example `python -m pip install -e '.[bam,p
 | `parakeet` | Compiled CN grid, clonality and HLA lookup kernels |
 | `all` | All analysis extras |
 
-The first alignment run with MHC reads can download a pinned IPD-IMGT/HLA FASTA via Datacache. Supply a local `--hla-fasta` for offline use. Without typed alleles, `--no-infer-hla` skips candidate search. In [12 donors with matched assays](docs/hla-assays.md), blind class I typing recovered 52/64 expected alleles from WES, 56/64 from WGS and 60/64 from RNA. Only four donors had all three loci correct in every assay. Supply independent typing for allele-level analysis.
+The first alignment run with MHC reads can download a pinned IPD-IMGT/HLA FASTA via Datacache. Supply a local `--hla-fasta` for offline use. Without typed alleles, `--no-infer-hla` skips candidate search. In [32 reserved exomes](docs/hla-wes.md), blind class I typing with `--assay wes` recovered 170/185 expected two-field alleles. All three loci agreed with independent typing for 19/32 donors. See also the [matched WGS and RNA results](docs/hla-assays.md). Supply independent typing for allele-level analysis.
 
 ### Run stages separately
 

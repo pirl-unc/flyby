@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import inspect
 import json
 import math
 import statistics
@@ -194,8 +195,15 @@ def main():
             print(name, write_fastq(path, dest / (name + ".fq")), flush=True)
             continue
         start = time.perf_counter()
+        options = {"wes": row["assay"] == "wes"} if "wes" in inspect.signature(hla_from_alignments).parameters else {}
         _, calls, notes, _ = hla_from_alignments(
-            {"rna" if rna else "normal": path}, (), None, fasta=panel, genome_build=row["build"], backend="numpy"
+            {"rna" if rna else "normal": path},
+            (),
+            None,
+            fasta=panel,
+            genome_build=row["build"],
+            backend="numpy",
+            **options,
         )
         if any("reference unavailable" in note for note in notes):
             raise RuntimeError(notes)

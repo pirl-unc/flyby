@@ -380,6 +380,7 @@ def pileup_counts(
     bias: dict[str, dict[str, Any]] | None = None,
     reference_filename: str | Path | None = None,
     deduplicate_umis: bool = True,
+    biallelic_only: bool = False,
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """Count complete alleles in sorted windows, sharing seeks across nearby sites."""
     counts: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
@@ -412,6 +413,8 @@ def pileup_counts(
                         if observed is None:
                             continue
                         allele = "alt" if observed == v.alt else "ref" if observed == v.ref else "other"
+                        if biallelic_only and allele == "other":
+                            continue
                         if by_cell and deduplicate_umis and r.has_tag("UB"):
                             molecules[cell, r.get_tag("UB")][allele] += 1
                             continue
@@ -603,10 +606,8 @@ def candidate_cell_snvs(
     return dict(results)
 
 
-def _germline_sites(path: str | Path) -> Iterable[tuple[str, int, str, str]]:
-    """Collapse consecutive duplicates and reject split ALTs before sampling."""
-    previous = None
-    conflict = False
+def _germline_records(path: str | Path) -> Iterable[tuple[str, int, str, str, str]]:
+    """Stream passing biallelic SNVs with INFO, without using sample genotypes."""
     header = False
     with open_text(path) as f:
         for line in f:
@@ -616,7 +617,7 @@ def _germline_sites(path: str | Path) -> Iterable[tuple[str, int, str, str]]:
                 continue
             if not header:
                 raise ValueError(f"Missing #CHROM header in {path}")
-            c, pos, _, ref, alt, _, filt, _ = line.split("\t", 7)
+            c, pos, _, ref, alt, _, filt, info, *_ = line.rstrip("\r\n").split("\t", 8)
             ref, alt = ref.upper(), alt.upper()
             if filt not in ("PASS", ".") or len(ref) != 1 or len(alt) != 1:
                 continue
@@ -626,17 +627,25 @@ def _germline_sites(path: str | Path) -> Iterable[tuple[str, int, str, str]]:
             position = int(pos)
             if position < 1:
                 raise ValueError("Germline positions must be positive")
-            site = (chrom, position, ref, alt)
-            if previous is not None:
-                if previous[:2] == site[:2]:
-                    conflict |= previous != site
-                    continue
-                if not conflict:
-                    yield previous
-            previous = site
-            conflict = False
+            yield chrom, position, ref, alt, info
     if not header:
         raise ValueError(f"Missing #CHROM header in {path}")
+
+
+def _germline_sites(path: str | Path) -> Iterable[tuple[str, int, str, str]]:
+    """Collapse consecutive duplicates and reject split ALTs before sampling."""
+    previous = None
+    conflict = False
+    for chrom, position, ref, alt, _ in _germline_records(path):
+        site = (chrom, position, ref, alt)
+        if previous is not None:
+            if previous[:2] == site[:2]:
+                conflict |= previous != site
+                continue
+            if not conflict:
+                yield previous
+        previous = site
+        conflict = False
     if previous is not None and not conflict:
         yield previous
 

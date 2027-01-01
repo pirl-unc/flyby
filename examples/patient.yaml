@@ -1,0 +1,37 @@
+# All identifiers, paths and observations are fictitious.
+schema: flyby-patient-v1
+patient_id: P01
+days_relative_to: baseline_biopsy
+visits:
+  - {id: baseline, day: 0}
+  - {id: on_treatment, day: 42}
+  - {id: progression, day: 187}
+specimens:
+  - {id: N1, visit: baseline, source: blood, role: normal}
+  - {id: A0, visit: baseline, source: lung, lesion: A, role: tumor}
+  - {id: B0, visit: baseline, source: liver, lesion: B, role: tumor}
+  - {id: N2, visit: on_treatment, source: blood, role: normal}
+  - {id: A1, visit: on_treatment, source: lung, lesion: A, role: tumor}
+  - {id: C2, visit: progression, source: bone, lesion: C, role: tumor}
+# One row per run. A rerun of the same library stays linked to its original ID.
+runs:
+  - {id: R01, specimen: N1, aliquot: N1a, extraction: D1, library: L01, assay: WGS, platform: Illumina, build: GRCh38, path: example/R01.cram}
+  - {id: R02, specimen: A0, aliquot: A0a, extraction: D2, library: L02, assay: WGS, platform: Illumina, build: GRCh38, path: example/R02.cram}
+  - {id: R03, specimen: A0, aliquot: A0b, extraction: X1, library: L03, assay: RNA, platform: Illumina, build: GRCh38, path: example/R03.bam}
+  - {id: R04, specimen: A0, aliquot: A0b, extraction: X1, library: L04, assay: RNA, platform: PacBio-Kinnex, build: GRCh38, path: example/R04.bam}
+  - {id: R05, specimen: B0, aliquot: B0a, extraction: D3, library: L05, assay: WES, platform: Illumina, capture: example-kit, build: GRCh38, path: example/R05.bam}
+  - {id: R06, specimen: B0, aliquot: B0b, extraction: X2, library: L06, assay: RNA, platform: Illumina, build: GRCh38, path: example/R06.bam}
+  - {id: R07, specimen: N2, aliquot: N2a, extraction: D4, library: L07, assay: WGS, platform: Illumina, build: GRCh38, path: example/R07.cram}
+  - {id: R08, specimen: A1, aliquot: A1a, extraction: D5, library: L08, assay: WGS, platform: ONT, build: GRCh38, path: example/R08.bam}
+  - {id: R09, specimen: A1, aliquot: A1b, extraction: X3, library: L09, assay: RNA, platform: Illumina, build: GRCh38, path: example/R09.bam}
+  - {id: R10, specimen: C2, aliquot: C2a, extraction: D6, library: L10, assay: WGS, platform: Illumina, build: GRCh38, path: example/R10.cram}
+  - {id: R11, specimen: C2, aliquot: C2a, extraction: D6, library: L11, assay: WGS, platform: PacBio-HiFi, build: GRCh38, path: example/R11.bam}
+  - {id: R12, specimen: C2, aliquot: C2b, extraction: X4, library: L12, assay: RNA, platform: ONT-direct, build: GRCh38, path: example/R12.bam}
+  - {id: R13, specimen: A0, aliquot: A0b, extraction: X1, library: L03, assay: RNA, platform: Illumina, build: GRCh38, path: example/R13.bam}
+# Only source compatibility can be inferred from donor identity. Depth normalization
+# needs a separate decision about assay, reference and capture compatibility.
+normal_candidates:
+  - {tumor: A0, inherited_genotype: [N1], paired_depth_candidates: [N1]}
+  - {tumor: B0, inherited_genotype: [N1], paired_depth_candidates: []}
+  - {tumor: A1, inherited_genotype: [N1, N2], paired_depth_candidates: []}
+  - {tumor: C2, inherited_genotype: [N1, N2], paired_depth_candidates: [N1, N2], paired_depth_runs: [R10]}

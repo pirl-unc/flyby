@@ -1,0 +1,215 @@
+"""Compare libraries within a declared patient without pooling their measurements."""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from itertools import combinations
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .common import open_text, validate_build
+from .fingerprint import compare_fingerprints, fingerprint, load_panel
+from .version import __version__
+
+
+def _text(row: dict, field: str) -> str:
+    value = row.get(field)
+    if not isinstance(value, str) or not value.strip() or value.strip() != value:
+        raise ValueError(f"Expected nonempty text for {field}")
+    return value
+
+
+def _index(data: dict, name: str) -> dict[str, dict]:
+    rows = data.get(name)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"Expected a nonempty list of {name}")
+    index = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f"Invalid row in {name}")
+        key = _text(row, "id")
+        if key in index:
+            raise ValueError(f"Duplicate id in {name}: {key}")
+        index[key] = row
+    return index
+
+
+def _normal_links(data, specimens, runs, included):
+    """Restrict user-declared links to the selected time window. They confer no approval."""
+    links = data.get("normal_candidates", [])
+    if not isinstance(links, list):
+        raise ValueError("Expected a list of normal candidates")
+    active = {runs[key]["specimen"] for key in included}
+    seen = set()
+    selected = []
+    for row in links:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid normal candidate")
+        tumor = _text(row, "tumor")
+        if tumor in seen or tumor not in specimens or specimens[tumor]["role"] != "tumor":
+            raise ValueError(f"Invalid or repeated tumor link {tumor}")
+        seen.add(tumor)
+        link: dict[str, Any] = {"tumor": tumor}
+        for field in ("inherited_genotype", "paired_depth_candidates", "paired_depth_runs"):
+            if field not in row:
+                continue
+            keys = row[field]
+            if not isinstance(keys, list) or not all(isinstance(x, str) for x in keys) or len(set(keys)) != len(keys):
+                raise ValueError(f"Expected unique ids in {field}")
+            if field == "paired_depth_runs":
+                if any(x not in runs or runs[x]["specimen"] != tumor or runs[x]["assay"] == "RNA" for x in keys):
+                    raise ValueError(f"Invalid tumor DNA run for {tumor}")
+                link[field] = [x for x in keys if x in included]
+            else:
+                if any(x not in specimens or specimens[x]["role"] != "normal" for x in keys):
+                    raise ValueError(f"Invalid normal specimen for {tumor}")
+                link[field] = [x for x in keys if x in active]
+        if tumor in active:
+            selected.append(link)
+    return selected
+
+
+def _manifest(path: Path, as_of_day: int | None) -> dict:
+    with open_text(path) as stream:
+        data = yaml.safe_load(stream)
+    if not isinstance(data, dict) or data.get("schema") != "flyby-patient-v1":
+        raise ValueError("Expected schema flyby-patient-v1")
+    patient = _text(data, "patient_id")
+    visits, specimens, runs = (_index(data, group) for group in ("visits", "specimens", "runs"))
+    if as_of_day is not None and type(as_of_day) is not int:
+        raise ValueError("Expected an integer day")
+    for visit in visits.values():
+        if type(visit.get("day")) is not int:
+            raise ValueError("Each visit requires an integer day")
+    for sample in specimens.values():
+        if _text(sample, "visit") not in visits or sample.get("role") not in ("tumor", "normal"):
+            raise ValueError(f"Invalid visit or role for {sample['id']}")
+        for field in ("source", "lesion"):
+            if field in sample:
+                _text(sample, field)
+    included = {}
+    parents = {}
+    for key, run in runs.items():
+        for field in ("specimen", "aliquot", "extraction", "library", "assay", "platform", "build", "path"):
+            _text(run, field)
+        for field in ("reference_filename", "capture"):
+            if field in run:
+                _text(run, field)
+        sample = specimens.get(run["specimen"])
+        if sample is None or run["assay"] not in ("WGS", "WES", "RNA"):
+            raise ValueError(f"Invalid specimen or assay for {key}")
+        validate_build(run["build"])
+        day = visits[sample["visit"]]["day"]
+        available = run.get("available_day", day)
+        if type(available) is not int or available < day:
+            raise ValueError(f"Invalid available_day for {key}")
+        for field, parent in (
+            ("aliquot", ("specimen",)),
+            ("extraction", ("aliquot",)),
+            ("library", ("extraction", "assay", "capture")),
+        ):
+            expected = tuple(run.get(p) for p in parent)
+            if parents.setdefault((field, run[field]), expected) != expected:
+                raise ValueError(f"Inconsistent {field} {run[field]}")
+        if as_of_day is None or available <= as_of_day:
+            included[key] = run
+    if not included:
+        raise ValueError("No runs available for the selected day")
+    if len({run["build"] for run in included.values()}) != 1:
+        raise ValueError("Use one genome build per patient comparison")
+    active = {run["specimen"] for run in included.values()}
+    used = {specimens[x]["visit"] for x in active}
+    return dict(
+        patient_id=patient,
+        as_of_day=as_of_day,
+        visits=[dict(id=k, day=v["day"]) for k, v in visits.items() if k in used],
+        specimens=[
+            {f: s[f] for f in ("id", "role", "visit", "source", "lesion") if f in s}
+            for k, s in specimens.items()
+            if k in active
+        ],
+        runs=included,
+        declared_normal_candidates=_normal_links(data, specimens, runs, included),
+    )
+
+
+def profile_patient(
+    manifest: str | Path,
+    sites_vcf: str | Path,
+    *,
+    max_sites: int = 1000,
+    reference_filename: str | Path | None = None,
+    as_of_day: int | None = None,
+) -> dict:
+    """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
+    root = Path(manifest).parent
+    report = _manifest(Path(manifest), as_of_day)
+    runs = report.pop("runs")
+    build = next(iter(runs.values()))["build"]
+    sites, af = load_panel(sites_vcf, build, max_sites)
+    digest = hashlib.sha256()
+    for site, freq in zip(sites, af, strict=True):
+        digest.update(f"{site.mutation_id}\t{float(freq):.17g}\n".encode())
+    roles = {s["id"]: s["role"] for s in report["specimens"]}
+    seen = set()
+    evidence = {}
+    imbalanced = {}
+    summaries = []
+    for key, run in runs.items():
+        alignment = root / run["path"]
+        stat = alignment.stat()
+        inode = (stat.st_dev, stat.st_ino)
+        if inode in seen:
+            raise ValueError(f"Repeated alignment file for run {key}")
+        seen.add(inode)
+        ref = Path(reference_filename) if reference_filename else None
+        if "reference_filename" in run:
+            ref = root / run["reference_filename"]
+        counts = fingerprint(alignment, sites, build, ref)
+        evidence[key] = counts
+        imbalanced[key] = roles[run["specimen"]] == "tumor" or run["assay"] == "RNA"
+        record = {
+            f: run[f]
+            for f in (
+                "id",
+                "specimen",
+                "aliquot",
+                "extraction",
+                "library",
+                "assay",
+                "platform",
+                "build",
+                "capture",
+                "available_day",
+            )
+            if f in run
+        }
+        summaries.append(dict(**record, covered_sites=int((counts[:, 0] >= 8).sum())))
+    pairs = []
+    for left, right in combinations(runs, 2):
+        dependency = next(
+            (f for f in ("library", "extraction", "aliquot", "specimen") if runs[left][f] == runs[right][f]), None
+        )
+        stats = compare_fingerprints(
+            sites,
+            af,
+            evidence[left],
+            evidence[right],
+            left_imbalance=imbalanced[left],
+            right_imbalance=imbalanced[right],
+        )
+        pairs.append(dict(left=left, right=right, shared_material=dependency, **stats))
+    statuses = Counter(p["status"] for p in pairs)
+    return dict(
+        schema="flyby-patient-qc-v1",
+        flyby_version=__version__,
+        **report,
+        panel=dict(build=build, sites=len(sites), sha256=digest.hexdigest()),
+        runs=summaries,
+        pairs=pairs,
+        status_counts=dict(statuses),
+        review_required=not pairs or statuses["match"] != len(pairs),
+    )

@@ -53,6 +53,8 @@ def prepare(path, row, reference):
     if wgs and reference is None:
         raise ValueError("Supply the GRCh38 CRAM reference with --reference")
     host = "giab" if row["donor"] == "HG002" else "1000genomes"
+    if row.get("split") == "long":
+        host = "1000g-ont"
     url = (GEUVADIS if rna else f"https://{host}.s3.amazonaws.com/") + row["source"]
     opts = ["-T", str(reference.resolve())] if wgs else []
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:

@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping
 import numpy as np
 
 from .hla import _word_windows, normalize_allele
+from .hla_ranking import Ranking
 
 
 def _batch_hits(batch: list[str], lookup: dict[int, int]) -> Iterable[list[int]]:
@@ -173,6 +174,8 @@ def read_pair(
     *,
     rna: bool,
     wes: bool = False,
+    ranking: Ranking | None = None,
+    rescue: bool = False,
 ) -> dict[str, str] | None:
     """Rank one or two templates. None requests the original sparse-data path."""
     sizes = np.array([len(x) for x in indices])
@@ -251,7 +254,17 @@ def read_pair(
         )
     valid = (families[:, None] != families[None, :]) & (word_gain >= 8) & supported
     valid &= score >= score.diagonal().max() + 0.02
+    if rescue and wes and not clean and str(families[0]).startswith("HLA-B*"):
+        # For a captured locus, test a smaller gain only when the weaker
+        # allele adds both sequence diversity and independent fragments.
+        extra = (families[:, None] != families[None, :]) & (word_gain >= 14)
+        extra &= read_gain >= max(6, np.sqrt(norm) / 4)
+        extra &= reads >= norm + max(4, min_reads, 0.01 * norm) - 1e-8
+        supported |= extra
+        valid |= extra & (score >= score.diagonal().max() + 0.01)
     np.fill_diagonal(valid, True)
+    if ranking is not None:
+        ranking.record(families, score, valid, reads, read_gain, words, word_gain, supported, typical, norm)
     score[~valid] = -np.inf
     left, right = np.nonzero(score >= score.max() - 1e-8)
     shared = {families[left[0]], families[right[0]]}

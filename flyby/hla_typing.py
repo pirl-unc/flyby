@@ -25,6 +25,7 @@ from .hla import (
     normalize_allele,
 )
 from .hla_pairs import read_evidence, read_pair
+from .hla_ranking import Ranking
 from .loci import GeneIntervals
 
 CLASS_I = {"HLA-A", "HLA-B", "HLA-C"}
@@ -356,6 +357,8 @@ def infer_hla_candidates(
     rna: bool = False,
     genomic: bool = False,
     wes: bool = False,
+    ranking: Ranking | None = None,
+    rescue: bool = False,
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
@@ -403,6 +406,8 @@ def infer_hla_candidates(
             references,
             rna=rna,
             wes=wes,
+            ranking=ranking,
+            rescue=rescue,
         )
         if pair is not None:
             return {a: references[seq] for a, seq in sorted(pair.items())}

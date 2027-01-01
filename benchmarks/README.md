@@ -293,3 +293,40 @@ not establish a numerical frequency. Neither set represents a random population.
 Freeze code and thresholds before viewing scores. Further tuning requires new
 donors. For a baseline run with an older package, put the archived source ahead
 of this checkout in PYTHONPATH and run `python benchmarks/hla_compare.py`.
+
+## Ranked class I validation
+
+Use the [frozen manifest](hla_validation.tsv) and [results](../docs/hla-ranking.md).
+The new exome sets exclude families in prior Flyby cohorts and reserve
+candidate HPRC and ONT direct RNA families as in the earlier exome selection.
+Order remaining donors with resolved labels and high-coverage availability
+by SHA-256 of `flyby-23-` plus ID, take one per documented family, and
+alternate calibration and evaluation. The additional long-read cohorts
+use indexed [public GRCh38 read alignments](https://1000g-ont.s3.amazonaws.com/index.html)
+from the 1KGP PacBio WGS and ONT collections. Allow at least one independently
+resolvable locus, excluding previously exposed families and the calibration
+split. GM and NA identifiers use the same numeric Coriell sample ID.
+Keep a shared evaluation donor in the same split. The enriched group uses
+the remaining labeled non-common alleles with accessible phase 3 exomes.
+Four other candidates lacked a mapped exome in that collection.
+
+From a checkout with samtools and the BAM extra, prepare public HLA slices.
+The caller never opens the label or CIWD files. Scoring fails on missing
+outputs. Reuse data across models and provide fresh call directories.
+
+```sh
+set -e
+data=out/validation
+for split in calibration evaluation uncommon long; do
+    python -m benchmarks.hla_validation prepare "$data" --split "$split"
+    python -m benchmarks.hla_validation call "$data" out/base --split "$split"
+done
+python -m benchmarks.hla_validation fit "$data" out/base --split calibration >out/reliability.json
+python -m benchmarks.hla_validation score "$data" out/base --split evaluation --calibration out/reliability.json
+python -m benchmarks.hla_validation score "$data" out/base --split uncommon
+for platform in hifi ont; do
+    python -m benchmarks.hla_validation score "$data" out/base --split long --platform "$platform"
+done
+python -m benchmarks.hla_validation call "$data" out/rescue --split evaluation --rescue
+python -m benchmarks.hla_validation score "$data" out/rescue --split evaluation
+```

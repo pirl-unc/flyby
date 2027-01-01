@@ -27,6 +27,11 @@ panels for DNA and RNA respectively. All patient runs must be on one build.
 Store the report like genotype data. It contains HLA names, per-run
 alternatives, and specimen and visit identifiers.
 
+Bare `--joint-hla` and `joint_hla=True` use the consensus procedure below.
+[Shared fragment scoring](shared-hla.md) uses the same identity checks,
+representative selection and normal conflict veto. Select it with
+`--joint-hla shared` or `joint_hla="shared"` to compare both methods.
+
 ## Safeguards and interpretation
 
 1. Flyby selects available runs before reading any alignment. Every included

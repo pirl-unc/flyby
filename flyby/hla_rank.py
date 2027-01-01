@@ -11,6 +11,7 @@ from pathlib import Path
 from .common import open_text, validate_build
 from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences
 from .hla_index import indexed_locus
+from .hla_pairs import FragmentEvidence
 from .hla_ranking import Ranking, ont_extension
 from .hla_realign import MAX_PAIRS, recheck
 from .hla_typing import infer_hla_candidates, load_hla_panel
@@ -69,6 +70,7 @@ def rank_hla(
     extend_ont: bool = False,
     calibration: str | Path | None = None,
     genes: Iterable[str] = GENES,
+    _evidence: dict[str, FragmentEvidence] | None = None,
 ) -> dict:
     """Rank independent blind alternatives. Keep fallback and singleton evidence explicit."""
     validate_build(genome_build)
@@ -120,6 +122,7 @@ def rank_hla(
             wes=assay == "wes",
             ranking=ranking,
             rescue=rescue,
+            _evidence=_evidence,
         )
         locus = ranking.finish(calls)
         if check:

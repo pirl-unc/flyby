@@ -4,12 +4,25 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
 
 from .hla import _word_windows, normalize_allele
 from .hla_ranking import Ranking
+
+
+@dataclass(frozen=True)
+class FragmentEvidence:
+    """One locus in one library. Never put this in a report or a reference cache."""
+
+    indices: tuple[np.ndarray, ...]
+    labels: np.ndarray
+    diversity: np.ndarray
+    depth: np.ndarray
+    signatures: Counter[bytes]
+    coding_templates: tuple[str, ...] = ()
 
 
 def _batch_hits(batch: list[str], lookup: dict[int, int], k: int = 21) -> Iterable[list[int]]:
@@ -80,9 +93,9 @@ def read_evidence(
     return depth, signatures, spans
 
 
-def _compatibility(
-    signatures: Counter[bytes], matrix: np.ndarray, positive: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def _fragment_classes(
+    signatures: Counter[bytes], matrix: np.ndarray, positive: np.ndarray, *, fallbacks=None
+) -> dict[int, float]:
     """Intersect template bitsets within each read, grouping equal results.
 
     In long, noisy reads a single error can contradict an otherwise good
@@ -103,7 +116,10 @@ def _compatibility(
                 break
         if mask:
             classes[mask] += count
-        elif len(bits) > 160:
+        if len(bits) > 160 and (not mask or fallbacks is not None):
+            # If the only whole-read templates are later omitted, the same
+            # local matches must be available as in a fresh, smaller search.
+            windows = classes if not mask or fallbacks is None else fallbacks.setdefault(mask, defaultdict(float))
             for start in range(0, len(bits), 160):
                 block = bits[start : start + 160]
                 if len(block) < 5:
@@ -112,13 +128,24 @@ def _compatibility(
                 for x in block[1:]:
                     mask &= x
                 if mask:
-                    classes[mask] += count * len(block) / len(bits)
+                    windows[mask] += count * len(block) / len(bits)
+    return classes
+
+
+def _unpack(classes: dict[int, float], n: int) -> tuple[np.ndarray, np.ndarray]:
     # Sum in a stable order independent of the order of distinct reads.
     masks = sorted(classes)
-    data = b"".join(m.to_bytes(packed.shape[1], "little") for m in masks)
-    rows = np.frombuffer(data, dtype=np.uint8).reshape(len(masks), packed.shape[1])
-    matches = np.unpackbits(rows, axis=1, count=len(matrix), bitorder="little")
+    width = (n + 7) // 8
+    data = b"".join(m.to_bytes(width, "little") for m in masks)
+    rows = np.frombuffer(data, dtype=np.uint8).reshape(len(masks), width)
+    matches = np.unpackbits(rows, axis=1, count=n, bitorder="little")
     return matches.T.astype(np.float64), np.array([classes[m] for m in masks])
+
+
+def _compatibility(
+    signatures: Counter[bytes], matrix: np.ndarray, positive: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    return _unpack(_fragment_classes(signatures, matrix, positive), len(matrix))
 
 
 def _union(matrix: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

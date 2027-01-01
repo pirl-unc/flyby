@@ -6,7 +6,7 @@ import hashlib
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -154,7 +154,7 @@ def profile_patient(
     max_sites: int = 1000,
     reference_filename: str | Path | None = None,
     as_of_day: int | None = None,
-    joint_hla: bool = False,
+    joint_hla: bool | Literal["consensus", "shared"] = False,
     track_somatic: bool = False,
     hla_cache: str | Path | None = None,
     realign: bool = False,
@@ -162,6 +162,8 @@ def profile_patient(
     coding_hla_fasta: str | Path | None = None,
 ) -> dict:
     """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
+    if not isinstance(joint_hla, bool) and joint_hla not in ("consensus", "shared"):
+        raise ValueError("Expected consensus or shared joint HLA mode")
     if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
         raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
     root = Path(manifest).parent
@@ -253,5 +255,6 @@ def profile_patient(
             coding_hla_fasta,
             hla_cache=hla_cache,
             realign=realign,
+            shared=joint_hla == "shared",
         )
     return result

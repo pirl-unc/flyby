@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from . import hla_shared
 from .hla_rank import GENES, rank_hla
 from .hla_ranking import ont_extension
 
@@ -272,20 +273,31 @@ def _compare_run(decision, locus):
     return dict(status=status, joint_only=sorted(joint - observed), run_only=sorted(observed - joint))
 
 
-def _combine(runs, rankings):
+def _combine(runs, rankings, *, evidence=None):
     representatives = _representatives(runs)
+    shared = evidence is not None
+    if shared:
+        representatives = {
+            k: dict(run, technology=_platform(run.get("platform", "")), source=_source(run))
+            for k, run in representatives.items()
+        }
     results = {}
     for gene in GENES:
         loci = {k: r["loci"][gene] for k, r in rankings.items()}
+        score = hla_shared.scorer(representatives, loci, evidence, gene) if shared else None
         decision = _decide(representatives, loci)
+        if score:
+            decision = score(representatives, decision)
         decision["run_comparisons"] = {k: _compare_run(decision, locus) for k, locus in loci.items()}
         decision["leave_one_out"] = {}
         for key in representatives:
             remaining = {k: v for k, v in representatives.items() if k != key}
             check = _decide(remaining, loci)
+            if score:
+                check = score(remaining, check)
             decision["leave_one_out"][key] = dict(calls=check["calls"], status=check["status"])
         results[gene] = decision
-    return dict(
+    result = dict(
         status="provisional",
         differing_loci=[
             g
@@ -295,7 +307,8 @@ def _combine(runs, rankings):
         review_loci=[
             g
             for g, d in results.items()
-            if d["status"] not in ("corroborated", "refined")
+            if d["status"] not in ("corroborated", "refined", "supported")
+            or d.get("review_reasons")
             or d.get("basis") in ("ont_wes_extension", "partial_normal_match", "confirmed_realignment")
             or any(rankings[k]["loci"][g].get("realignment", {}).get("status") == "revised" for k in representatives)
         ],
@@ -303,6 +316,10 @@ def _combine(runs, rankings):
         excluded_replicates=sorted(set(runs) - set(representatives)),
         loci=results,
     )
+    if shared:
+        result["model"] = hla_shared.MODEL
+        result["consensus"] = _combine(runs, rankings)
+    return result
 
 
 def _platform(value):
@@ -314,7 +331,7 @@ def _platform(value):
     return "short" if "illumina" in name else "other"
 
 
-def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache=None, realign=False):
+def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache=None, realign=False, shared=False):
     """Called only on the in-memory results of this manifest's QC pass."""
     if report["review_required"]:
         return dict(status="blocked_identity", loci={})
@@ -323,6 +340,7 @@ def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache
     if not any(_source(run) == "normal" for run in sources.values()):
         return dict(status="no_normal_dna", loci={})
     ranked = {}
+    evidence = {k: {} for k in _representatives(sources)} if shared else None
     for key, run in runs.items():
         assay = run["assay"].lower()
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
@@ -337,7 +355,8 @@ def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache
             hla_fasta=coding if assay == "rna" else genomic,
             limit=15,
             hla_cache=hla_cache,
+            _evidence=evidence.get(key) if evidence is not None else None,
         )
-    result = _combine(sources, ranked)
+    result = _combine(sources, ranked, evidence=evidence)
     result["independent"] = ranked
     return result

@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,7 @@ import yaml
 from flyby import profile_patient
 from flyby.cli import main
 from flyby.hla_joint import _combine, _decide, _representatives
+from flyby.hla_pairs import FragmentEvidence
 from flyby.hla_rank import GENES
 
 
@@ -64,7 +66,8 @@ def test_repeat_runs_and_libraries_do_not_multiply_support():
 
 
 @pytest.mark.parametrize("mismatch", [True, False])
-def test_patient_typing_obeys_qc_and_temporal_cutoff(tmp_path, monkeypatch, capsys, mismatch):
+@pytest.mark.parametrize("mode", [[], ["shared"]])
+def test_patient_typing_obeys_qc_and_temporal_cutoff(tmp_path, monkeypatch, capsys, mismatch, mode):
     example = Path(__file__).resolve().parents[1] / "examples" / "patient.yaml"
     data = yaml.safe_load(example.read_text())
     data["runs"] = [*data["runs"][:3], data["runs"][6]]
@@ -92,17 +95,30 @@ def test_patient_typing_obeys_qc_and_temporal_cutoff(tmp_path, monkeypatch, caps
 
     def rank(bam, **kwargs):
         seen.append(bam.name)
+        if mode:
+            words = tuple(np.arange(i, i + 8, dtype=np.int32) for i in (0, 8))
+            data = FragmentEvidence(
+                words, np.array(["a", "b"]), np.zeros(2), np.full(16, 10), Counter({w.tobytes(): 10 for w in words})
+            )
+            kwargs["_evidence"].update(dict.fromkeys(GENES, data))
         return dict(loci={gene: locus("ab") for gene in GENES})
 
     monkeypatch.setattr("flyby.patient.fingerprint", counts)
     monkeypatch.setattr("flyby.hla_joint.rank_hla", rank)
-    assert main(["patient", "--manifest", str(path), "--sites-vcf", str(vcf), "--joint-hla", "--as-of-day", "0"]) == 0
+    assert (
+        main(["patient", "--manifest", str(path), "--sites-vcf", str(vcf), "--joint-hla", *mode, "--as-of-day", "0"])
+        == 0
+    )
     report = json.loads(capsys.readouterr().out)
     result = report["joint_hla"]
     if mismatch:
         assert result["status"] == "blocked_identity" and not seen and not result["loci"]
     else:
         assert seen == ["R01.cram", "R02.cram"]
+        if mode:
+            assert result["model"] == "flyby-shared-v1"
+            assert result["loci"]["HLA-B"]["status"] == "supported"
+            result = result["consensus"]
         assert result["loci"]["HLA-B"]["status"] == "corroborated"
     assert "joint_hla" not in profile_patient(path, vcf, as_of_day=0)
 

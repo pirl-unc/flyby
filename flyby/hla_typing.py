@@ -24,7 +24,7 @@ from .hla import (
     normalize_allele,
 )
 from .hla_index import LocusIndex, _reference_words
-from .hla_pairs import read_evidence, read_pair
+from .hla_pairs import FragmentEvidence, _families, read_evidence, read_pair
 from .hla_ranking import Ranking
 from .loci import GeneIntervals
 
@@ -348,6 +348,7 @@ def infer_hla_candidates(
     wes: bool = False,
     ranking: Ranking | None = None,
     rescue: bool = False,
+    _evidence: dict[str, FragmentEvidence] | None = None,
 ) -> dict[str, str]:
     """Explain recurrent, locus-specific words jointly with up to two reference alleles.
 
@@ -392,6 +393,10 @@ def infer_hla_candidates(
         alleles = grouped[gene]
         keys, indices = indexes[gene]
         levels, signatures, spans = read_evidence(sequences, keys)
+        families = index.families if index else None
+        if _evidence is not None:
+            families = families or _families(tuple((a, references[a]) for a in alleles))
+            _evidence[gene] = FragmentEvidence(indices, *families, levels, signatures, tuple(alleles) if rna else ())
         active = levels[levels >= min_reads]
         if not active.size:
             return {}
@@ -407,7 +412,7 @@ def infer_hla_candidates(
             wes=wes,
             ranking=ranking,
             rescue=rescue,
-            family_data=index.families if index else None,
+            family_data=families,
         )
         if pair is not None:
             return {a: references[seq] for a, seq in sorted(pair.items())}

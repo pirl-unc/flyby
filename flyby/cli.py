@@ -220,7 +220,12 @@ def build_parser() -> argparse.ArgumentParser:
     rank.add_argument("-o", "--output", help="Write ranking JSON here (default stdout).")
     patient = sub.add_parser("patient", help="Check genetic agreement across a patient manifest.")
     patient.add_argument(
-        "--joint-hla", action="store_true", help="Compare class I alternatives only after identity QC."
+        "--joint-hla",
+        nargs="?",
+        const="consensus",
+        choices=("consensus", "shared"),
+        default=False,
+        help="Combine class I evidence after identity QC. Use shared for experimental fragment likelihoods.",
     )
     patient.add_argument(
         "--track-somatic", action="store_true", help="Recount tumor DNA SNVs across identity-verified runs."

@@ -79,6 +79,9 @@ Check `review_required` and each pair's status. Add `--joint-hla` for
 [provisional patient HLA comparisons](docs/joint-hla.md) after all runs
 pass identity screening. This opt-in report contains allele names. Inspect
 `joint_hla.review_loci` and each decision before using the result.
+Use [`--joint-hla shared`](docs/shared-hla.md) to score the same candidate
+pairs against each library's fragments and compare allele balance across
+samples. This experimental mode also returns the original consensus.
 
 For DNA comparisons with an independent normal, check each pair's
 `mixtures` for directional evidence of unrelated DNA. Add a `somatic_vcf`

@@ -495,3 +495,44 @@ truth is excluded. A tied independent prediction fails exactness unless
 a recheck explicitly resolves it. `joint_gains` and `joint_losses` are
 paired changes relative to that row's method. CIWD counts measure
 two-field names recovered at resolved loci. See [results and limits](../docs/multimodal-hla.md).
+
+## Shared fragment scoring
+
+Follow the setup in [matched genomic libraries](#matched-genomic-libraries)
+through the reference and table downloads. Use IPD 3.65.0 for both panels.
+The registered inputs combine [genomic libraries](hla_multimodal.tsv),
+[12 earlier RNA donors](hla_assays.tsv) and [17 additional families](hla_shared.tsv).
+Use a fresh prediction directory. Calling checks the reference hashes,
+sample counts and builds. Only scoring reads truth labels.
+
+```sh
+python - <<'PY'
+from pathlib import Path
+from flyby.hla import fetch_imgt_hla_fasta
+path = Path("out/multimodal/hla_nuc.fasta")
+if not path.exists():
+    path.symlink_to(fetch_imgt_hla_fasta("3650", genomic=False).resolve())
+PY
+for group in development reserved catalog pilot rna; do
+  dir="out/shared/$group"
+  python -m benchmarks.hla_shared prepare "$group" "$data" "$dir" --reference "$ref"
+  python -m benchmarks.hla_shared call "$group" "$data" "$dir" --cache out/shared/index
+  python -m benchmarks.hla_shared score "$group" "$data" "$dir" > "$dir/summary.json"
+done
+```
+
+Development includes the paired cohort and additional families whose
+SHA-256 of `shared31` plus family ID starts with a byte below 128. Reserve
+the other additional families and the new, Vienna and long groups. Keep
+catalog separate. The new RNA manifest selects one eligible previously
+unpaired Geuvadis donor per family in donor order, excluding families
+already used for DNA testing. Call with known links at each library's
+build. Do not use these slices as a patient identity panel.
+
+`shared_gains` and `shared_losses` compare exact sets on the same labels.
+`without_*` omits an assay in three-library groups. `before_normal_guard`
+retains the result before the replicated-normal safeguard. With a local
+`ciwd.csv`, report name recovery by CIWD category. The percentile interval
+resamples donors with resolved labels 10,000 times with seed 31, keeping
+each donor's paired calls and labels together. See
+[shared scoring and limitations](../docs/shared-hla.md#evaluation).

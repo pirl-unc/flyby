@@ -88,7 +88,8 @@ def write_vcf(path, markers):
         f.write("chr2\t13\t.\tA\tAG\t.\tPASS\t.\n")
 
 
-def test_mixture_triggers_review_before_hla_and_somatic_io(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", [True, "shared"])
+def test_mixture_triggers_review_before_hla_and_somatic_io(tmp_path, monkeypatch, mode):
     path, panel = patient_inputs(tmp_path)
     sites, af = load_panel(panel, "GRCh38", 1000)
     normal, mixed = synthetic_counts(af, fraction=0.04)
@@ -99,7 +100,7 @@ def test_mixture_triggers_review_before_hla_and_somatic_io(tmp_path, monkeypatch
         return mixed if bam.stem == "R02" else normal
 
     monkeypatch.setattr("flyby.patient.fingerprint", counts)
-    report = profile_patient(path, panel, track_somatic=True, joint_hla=True)
+    report = profile_patient(path, panel, track_somatic=True, joint_hla=mode)
     assert report["review_required"]
     assert report["joint_hla"]["status"] == report["somatic"]["status"] == "blocked_identity"
     first = report["pairs"][0]

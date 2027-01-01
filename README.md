@@ -64,6 +64,21 @@ print(sample.qc["sample_assessment"])
 print(flyby.summary_markdown(sample))
 ```
 
+### Compare runs across visits
+
+Use [patient QC](docs/patient.md) before combining evidence across normal DNA,
+tumor DNA and RNA. The [example manifest](examples/patient.yaml) shows multiple
+normals, lesions and visits with short and long reads. Substitute your own
+indexed alignments and build-matched common SNP panel.
+
+```sh
+flyby patient --manifest patient.yaml --sites-vcf panel.vcf.gz --as-of-day 42 -o qc.json
+```
+
+Check `review_required` and each pair's status. This command screens for
+genetic agreement. It keeps the samples separate and leaves HLA typing and
+tumor profiling to their respective workflows.
+
 ### Choose inputs
 
 | Available data | Add to `flyby run` | What to expect |

@@ -206,7 +206,15 @@ def build_parser() -> argparse.ArgumentParser:
         _arguments(p, name)
         if hasattr(p, "color"):
             setattr(p, "color", False)
+    patient = sub.add_parser("patient", help="Check genetic agreement across a patient manifest.")
+    patient.add_argument("--manifest", required=True, help="Patient YAML with visits, specimens and runs.")
+    patient.add_argument("--sites-vcf", required=True, help="Build-matched marker VCF with INFO/AF.")
+    patient.add_argument("--max-sites", type=int, default=1000, help="Maximum number of markers (default 1000).")
+    patient.add_argument("--as-of-day", type=int, help="Only include runs available through this day.")
+    patient.add_argument("--reference-filename", help="Default reference FASTA for CRAM decoding.")
+    patient.add_argument("-o", "--output", help="Write QC JSON here (default stdout).")
     if hasattr(parser, "color"):
+        setattr(patient, "color", False)
         setattr(parser, "color", False)
     return parser
 
@@ -307,6 +315,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = options.pop("output", None)
     quiet = options.pop("quiet", False)
     try:
+        if cmd == "patient":
+            from .patient import profile_patient
+
+            result = profile_patient(**options)
+            text = json.dumps(result, indent=2, allow_nan=False) + "\n"
+            if out:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                write_document(out, text)
+            else:
+                sys.stdout.write(text)
+            return 0
         if path := options.pop("screen_yaml", None):
             screen = load_screen_yaml(path)
             options["screen_result"] = screen

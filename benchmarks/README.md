@@ -215,3 +215,80 @@ coding FASTA and `--rna`. The two flags are mutually exclusive.
 python benchmarks/hla.py out/assays/HG002-hifi.bam out/assays/hla_gen.fasta --genomic
 python benchmarks/hla.py out/assays/NA11995-rna.bam out/assays/hla_nuc.fasta --rna --build GRCh37
 ```
+
+## Matched caller comparisons
+
+Use a checkout with the BAM extra. Prepare the 12 existing matched donors via the
+previous instructions, or run the following commands for WES alone. These use
+primary reads in the same indexed intervals, with mates handled independently.
+This controls which reads are available. Whole-file benchmarks with each tool's
+native extraction and paired ends are a separate experiment.
+
+```sh
+export PYTHONPATH="$PWD"
+python -m benchmarks.hla_compare prepare out/assays
+python -m benchmarks.hla_compare extract out/assays out/reads
+python -m benchmarks.hla_compare call out/assays out/flyby
+python -m benchmarks.hla_compare score out/assays out/flyby
+```
+
+Use a fresh output directory for every caller and version. Calls and FASTQ
+extraction never read the truth table. The caller receives a BAM and reference.
+Flyby saves calls, warnings, version and seconds per donor. Times include initial
+panel loading on the first call. Use the same thread budget and cache state for
+speed comparisons. Keep raw logs and native predictions outside source control.
+
+Use [T1K 1.0.10](https://github.com/mourisl/T1K/tree/v1.0.10) with the
+[IPD 3650 DAT](https://github.com/ANHIG/IMGTHLA/tree/3650) unzipped and
+`perl "$T1K/t1k-build.pl" -o ipd3650 -d hla.dat`. Use
+[OptiType](https://github.com/FRED-2/OptiType) 1.5.0 with its bundled references,
+RazerS3 and GLPK in a separate environment. Set T1K to the compiled checkout
+and OPT to the absolute optitype executable. Include its directory on PATH
+for dependencies. From the Flyby checkout run the following loop in a shell
+with error checking enabled. Save the complete external results.
+
+```sh
+set -e
+mkdir -p out/t1k out/optitype
+for input in out/reads/*-wes.fq; do
+    id=$(basename "$input" .fq)
+    perl "$T1K/run-t1k" -u "$input" --preset hla -t 4 -f ipd3650/ipd3650_dna_seq.fa \
+        --skipPostAnalysis -o "$id" --od out/t1k
+    cp "out/t1k/${id}_genotype.tsv" "out/t1k/$id.tsv"
+    env -u PYTHONPATH "$OPT" run --dna -i "$input" -o "out/optitype/$id" -p "$id" --threads 2
+    cp "out/optitype/$id/${id}_result.tsv" "out/optitype/$id.tsv"
+done
+python -m benchmarks.hla_compare score out/assays out/t1k --caller t1k
+python -m benchmarks.hla_compare score out/assays out/optitype --caller optitype
+```
+
+The scorer uses distinct two-field A, B and C names. It counts OptiType's first
+solution and T1K primary slots with positive quality. Alternatives resolving to
+the same name count once. Ambiguous slots remain unresolved in the strict
+metrics. Compatibility tests whether one choice per slot could yield the
+exact set. A singleton at an expected heterozygote remains partial. A correct
+singleton set cannot demonstrate homozygosity. Missing or malformed outputs
+contribute no matches, retain their expected denominators and cause a nonzero
+exit after the summary. Compare complete donors and empty loci alongside recall.
+
+### Reserved exomes
+
+Include `--split evaluation` or `--split challenge` on every prepare, call,
+extract and score command to select the corresponding rows of the
+[exome manifest](hla_exomes.tsv). Use only the matched split for development.
+The evaluation set contains 24 CHB/JPT and eight YRI donors from the
+[2014 HLA label table](https://pubmed.ncbi.nlm.nih.gov/24988075/).
+We required phase 3 high-coverage availability, resolved class I two-field
+labels and membership in the [1000 Genomes pedigree](https://1000genomes.s3.amazonaws.com/technical/working/20130606_sample_info/20130606_g1k.ped).
+We excluded pedigree families in the two earlier manifests, the HPRC release
+2 sequencing summary and the ONT direct RNA study PRJEB76585. We sorted
+eligible IDs in each group by SHA-256 of `flyby-23-` followed by the ID and
+kept one per listed family. This controls documented family IDs only.
+
+Five additional eligible donors carry at least one allele outside the worldwide
+[CIWD common subset](https://github.com/nmdp-bioinformatics/CIWD/tree/3c12d4f884219ba6fb77b93a43b65492e3a6ee35).
+Report this enriched challenge separately. Membership outside the subset does
+not establish a numerical frequency. Neither set represents a random population.
+Freeze code and thresholds before viewing scores. Further tuning requires new
+donors. For a baseline run with an older package, put the archived source ahead
+of this checkout in PYTHONPATH and run `python benchmarks/hla_compare.py`.

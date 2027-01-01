@@ -206,6 +206,17 @@ def build_parser() -> argparse.ArgumentParser:
         _arguments(p, name)
         if hasattr(p, "color"):
             setattr(p, "color", False)
+    rank = sub.add_parser("rank-hla", help="Report provisional class I sets and alternative genotypes.")
+    rank.add_argument("--bam", required=True, help="One indexed BAM or CRAM.")
+    rank.add_argument("--assay", required=True, choices=("wes", "wgs", "rna"), help="Library assay.")
+    rank.add_argument("--platform", required=True, choices=("short", "hifi", "ont", "other"), help="Read technology.")
+    rank.add_argument("--genome-build", choices=BUILDS, default="GRCh38", help="Reference assembly.")
+    rank.add_argument("--reference-filename", help="Reference FASTA for CRAM decoding.")
+    rank.add_argument("--hla-fasta", help="Genomic HLA panel for DNA or coding panel for RNA.")
+    rank.add_argument("--limit", type=int, default=5, help="Sets per list per gene (1 to 25).")
+    rank.add_argument("--rescue", action="store_true", help="Test the experimental short-read WES HLA-B support rule.")
+    rank.add_argument("--calibration", help="Matched short-read WES reliability table.")
+    rank.add_argument("-o", "--output", help="Write ranking JSON here (default stdout).")
     patient = sub.add_parser("patient", help="Check genetic agreement across a patient manifest.")
     patient.add_argument("--manifest", required=True, help="Patient YAML with visits, specimens and runs.")
     patient.add_argument("--sites-vcf", required=True, help="Build-matched marker VCF with INFO/AF.")
@@ -214,6 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     patient.add_argument("--reference-filename", help="Default reference FASTA for CRAM decoding.")
     patient.add_argument("-o", "--output", help="Write QC JSON here (default stdout).")
     if hasattr(parser, "color"):
+        setattr(rank, "color", False)
         setattr(patient, "color", False)
         setattr(parser, "color", False)
     return parser
@@ -315,10 +327,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = options.pop("output", None)
     quiet = options.pop("quiet", False)
     try:
-        if cmd == "patient":
+        if cmd in ("patient", "rank-hla"):
+            from .hla_rank import rank_hla
             from .patient import profile_patient
 
-            result = profile_patient(**options)
+            result = profile_patient(**options) if cmd == "patient" else rank_hla(**options)
             text = json.dumps(result, indent=2, allow_nan=False) + "\n"
             if out:
                 Path(out).parent.mkdir(parents=True, exist_ok=True)

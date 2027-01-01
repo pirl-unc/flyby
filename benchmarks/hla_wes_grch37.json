@@ -1,0 +1,19 @@
+{
+  "bins": {
+    "limited": {
+      "correct": 38,
+      "total": 43
+    },
+    "separated": {
+      "correct": 13,
+      "total": 14
+    }
+  },
+  "method": {
+    "build": "GRCh37",
+    "model": "flyby-sets-v1",
+    "rescue": false,
+    "sha256": "a62cbe927684e60786039b9c2f87d780995091891cc79cbd344bc11d3e64ead5"
+  },
+  "schema": "flyby-reliability-v1"
+}

@@ -79,6 +79,8 @@ Check `review_required` and each pair's status. This command screens for
 genetic agreement. It keeps the samples separate and leaves HLA typing and
 tumor profiling to their respective workflows.
 
+See [ranked HLA alternatives and validation](docs/hla-ranking.md) and the [development plan](docs/hla-development.md).
+
 ### Choose inputs
 
 | Available data | Add to `flyby run` | What to expect |

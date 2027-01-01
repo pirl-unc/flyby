@@ -15,6 +15,7 @@ Run `flyby` for a command index. For Bash completion, install `flyby[completion]
 | `flyby sv` | Structural VCF, optional CN evidence | Annotated SV TSV |
 | `flyby rna` | Expression, RNA VCF, aligned RNA or HLA counts | RNA context JSON |
 | `flyby hla` | Alleles, counts, alignments or other immune evidence | Vaxrank MHC JSON |
+| `flyby rank-hla` | [Blind class I alternatives](hla-ranking.md) from one alignment | Ranked HLA JSON |
 | `flyby cells` | Cell counts, optional reference and barcode evidence | Directory with cell tables and report |
 | `flyby qc` | Reads or other specimen evidence | QC JSON |
 | `flyby patient` | [Patient manifest](patient.md) and common marker VCF | Pairwise identity QC JSON |

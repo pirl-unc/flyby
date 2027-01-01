@@ -17,17 +17,22 @@ def _source(run):
 
 
 def _representatives(runs):
-    """Keep at most one measurement per extraction and specimen/assay."""
+    """Keep one run per extraction and specimen/assay, separating normal WGS technologies."""
     selected = {}
     extractions = set()
-    measured = set()
+    measured = defaultdict(set)
     for key in sorted(runs, key=lambda k: (-runs[k]["covered_sites"], k)):
         run = runs[key]
         group = run["specimen"], run["assay"]
-        if run["extraction"] in extractions or group in measured:
+        technology = "other"
+        if run["assay"] == "WGS" and _source(run) == "normal":
+            technology = _platform(run.get("platform", ""))
+        seen = measured[group]
+        repeated = technology in seen or "other" in seen or (seen and technology == "other")
+        if run["extraction"] in extractions or repeated:
             continue
         extractions.add(run["extraction"])
-        measured.add(group)
+        seen.add(technology)
         selected[key] = run
     return selected
 
@@ -60,12 +65,74 @@ def _confirmed_extension(runs, usable, anchor):
     return None
 
 
+def _normal_consensus(usable, normal, strong):
+    """Identify independent normal pairs and partial observations of those pairs."""
+    resolved = defaultdict(list)
+    partial = []
+    for key in normal:
+        locus = usable[key]
+        if locus["status"] == "pair":
+            resolved[tuple(locus["calls"])].append(key)
+        elif locus["status"] == "single":
+            partial.append(key)
+    for pair, supporters in resolved.items():
+        if strong and pair not in strong:
+            continue
+        if len(supporters) >= 2 and 2 * len(supporters) > len(normal):
+            return list(pair), "normal_majority", sorted(supporters), []
+        # A singleton that is consistent with a different normal library's
+        # pair is partial evidence. Never give it a vote for the second name.
+        if not partial or len(resolved) != 1 or any(not set(x["calls"]).issubset(pair) for x in usable.values()):
+            continue
+        if any(x["status"] == "tied" for x in usable.values()):
+            continue
+        for key in supporters:
+            top = usable[key]["alternatives"][0]
+            if top.get("reciprocal_gain", 0) < 3 or top.get("word_gain", 0) < 21:
+                continue
+            # Require strictly more reciprocal support for the pair than
+            # *all* singleton support in each partial library. Deep, one-name
+            # calls could otherwise acquire a spurious second allele.
+            if all(top["reciprocal_gain"] > usable[k].get("best_singleton_fragments", float("inf")) for k in partial):
+                return list(pair), "partial_normal_match", sorted(supporters), sorted(partial)
+    return None
+
+
+def _confirmed_recheck(usable, normal, strong):
+    """Promote only a revised pair independently confirmed in other normal DNA."""
+    revised = {
+        k: usable[k]["realignment"]["calls"]
+        for k in normal
+        if usable[k].get("realignment", {}).get("status") == "revised"
+    }
+    if not revised:
+        return None
+    pair = next(iter(revised.values()))
+    if strong and tuple(pair) not in strong:
+        return None
+    for k, locus in usable.items():
+        if not set(revised.get(k, locus["calls"])).issubset(pair):
+            return None
+    confirmations = [k for k in normal if k not in revised and usable[k]["status"] == "pair"]
+    if confirmations or len(revised) > 1:
+        return pair, sorted(revised), sorted(confirmations)
+    return None
+
+
 def _decide(runs, loci):
     usable = {k: loci[k] for k in runs if loci[k].get("alternatives")}
     normal = [k for k in usable if _source(runs[k]) == "normal"]
     if not normal:
         return dict(status="no_normal_evidence", calls=[], changed=False)
-    anchor = min(normal, key=lambda k: (runs[k]["assay"] != "WGS", -runs[k]["covered_sites"], k))
+    anchor = min(
+        normal,
+        key=lambda k: (
+            runs[k]["assay"] != "WGS",
+            -usable[k].get("best_singleton_fragments", 0),
+            -runs[k]["covered_sites"],
+            k,
+        ),
+    )
     original = usable[anchor]
     result = dict(
         anchor=anchor,
@@ -83,6 +150,8 @@ def _decide(runs, loci):
     if len(strong) > 1:
         return dict(result, status="normal_conflict", calls=[])
     if len(usable) < 2:
+        if original["status"] == "tied":
+            return dict(result, status="unresolved", calls=[])
         return result
 
     # A reference adjustment enters once through the anchor. Other runs
@@ -114,6 +183,20 @@ def _decide(runs, loci):
         )
         for pair in ordered[:5]
     ]
+    extractions = {runs[k].get("extraction") for k in normal}
+    independent = len(normal) >= 2 and None not in extractions and len(extractions) == len(normal)
+    if independent and (recheck := _confirmed_recheck(usable, normal, strong)):
+        pair, revised, confirmations = recheck
+        changed = pair != original["calls"]
+        return dict(
+            result,
+            status="refined" if changed else "corroborated",
+            calls=pair,
+            changed=changed,
+            basis="confirmed_realignment",
+            realigned_normals=revised,
+            confirming_normals=confirmations,
+        )
     if extension := _confirmed_extension(runs, usable, anchor):
         pair, confirmations = extension
         # The screened pair did not receive a vote from the anchor. Show
@@ -128,6 +211,18 @@ def _decide(runs, loci):
                 confirming_normals=confirmations,
                 screened_anchor=original["screened"][0],
             )
+    if independent and (consensus := _normal_consensus(usable, normal, strong)):
+        pair, basis, confirmations, partial = consensus
+        changed = pair != original["calls"]
+        return dict(
+            result,
+            status="refined" if changed else "corroborated" if len(confirmations) > 1 else "normal_only",
+            calls=pair,
+            changed=changed,
+            basis=basis,
+            confirming_normals=confirmations,
+            partial_normals=partial,
+        )
     proposed = ordered[0]
     if len(ordered) > 1 and totals[proposed] - totals[ordered[1]] < 1e-8:
         return dict(result, status="unresolved", calls=[])
@@ -158,12 +253,32 @@ def _decide(runs, loci):
     return dict(result, status="refined", calls=list(proposed), changed=True)
 
 
+def _compare_run(decision, locus):
+    """Compare independent calls without interpreting absence as a biological loss."""
+    joint = set(decision["calls"])
+    observed = set(locus["calls"])
+    if not joint:
+        return dict(status="no_joint_call")
+    if locus["status"] not in ("single", "pair"):
+        return dict(status="unresolved")
+    if observed == joint:
+        status = "same_set"
+    elif observed < joint:
+        status = "partial"
+    elif observed > joint:
+        status = "additional"
+    else:
+        status = "discordant"
+    return dict(status=status, joint_only=sorted(joint - observed), run_only=sorted(observed - joint))
+
+
 def _combine(runs, rankings):
     representatives = _representatives(runs)
     results = {}
     for gene in GENES:
         loci = {k: r["loci"][gene] for k, r in rankings.items()}
         decision = _decide(representatives, loci)
+        decision["run_comparisons"] = {k: _compare_run(decision, locus) for k, locus in loci.items()}
         decision["leave_one_out"] = {}
         for key in representatives:
             remaining = {k: v for k, v in representatives.items() if k != key}
@@ -172,10 +287,17 @@ def _combine(runs, rankings):
         results[gene] = decision
     return dict(
         status="provisional",
+        differing_loci=[
+            g
+            for g, d in results.items()
+            if any(x["status"] in ("partial", "additional", "discordant") for x in d["run_comparisons"].values())
+        ],
         review_loci=[
             g
             for g, d in results.items()
-            if d["status"] not in ("corroborated", "refined") or d.get("basis") == "ont_wes_extension"
+            if d["status"] not in ("corroborated", "refined")
+            or d.get("basis") in ("ont_wes_extension", "partial_normal_match", "confirmed_realignment")
+            or any(rankings[k]["loci"][g].get("realignment", {}).get("status") == "revised" for k in representatives)
         ],
         representatives=sorted(representatives),
         excluded_replicates=sorted(set(runs) - set(representatives)),
@@ -192,7 +314,7 @@ def _platform(value):
     return "short" if "illumina" in name else "other"
 
 
-def joint_hla(report, runs, root: Path, reference, genomic, coding):
+def joint_hla(report, runs, root: Path, reference, genomic, coding, *, hla_cache=None, realign=False):
     """Called only on the in-memory results of this manifest's QC pass."""
     if report["review_required"]:
         return dict(status="blocked_identity", loci={})
@@ -204,14 +326,17 @@ def joint_hla(report, runs, root: Path, reference, genomic, coding):
     for key, run in runs.items():
         assay = run["assay"].lower()
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
+        platform = _platform(run["platform"])
         ranked[key] = rank_hla(
             root / run["path"],
             assay=assay,
-            platform=_platform(run["platform"]),
+            platform=platform,
+            realign=realign and platform == "short" and _source(sources[key]) == "normal",
             genome_build=run["build"],
             reference_filename=ref,
             hla_fasta=coding if assay == "rna" else genomic,
             limit=15,
+            hla_cache=hla_cache,
         )
     result = _combine(sources, ranked)
     result["independent"] = ranked

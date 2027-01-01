@@ -156,12 +156,14 @@ def profile_patient(
     as_of_day: int | None = None,
     joint_hla: bool = False,
     track_somatic: bool = False,
+    hla_cache: str | Path | None = None,
+    realign: bool = False,
     genomic_hla_fasta: str | Path | None = None,
     coding_hla_fasta: str | Path | None = None,
 ) -> dict:
     """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
-    if not joint_hla and (genomic_hla_fasta or coding_hla_fasta):
-        raise ValueError("Use joint HLA typing with custom HLA references")
+    if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
+        raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
     root = Path(manifest).parent
     report = _manifest(Path(manifest), as_of_day)
     runs = report.pop("runs")
@@ -242,5 +244,14 @@ def profile_patient(
     if joint_hla:
         from .hla_joint import joint_hla as type_joint
 
-        result["joint_hla"] = type_joint(result, runs, root, reference_filename, genomic_hla_fasta, coding_hla_fasta)
+        result["joint_hla"] = type_joint(
+            result,
+            runs,
+            root,
+            reference_filename,
+            genomic_hla_fasta,
+            coding_hla_fasta,
+            hla_cache=hla_cache,
+            realign=realign,
+        )
     return result

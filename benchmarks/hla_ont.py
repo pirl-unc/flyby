@@ -28,7 +28,7 @@ def matched():
 
 
 def score(samples, labels, directory):
-    totals = {arm: Counter() for arm in ("ont", "wes", "extension", "wes_confirmed", "previous_joint", "joint")}
+    totals = {arm: Counter() for arm in ("ont", "wes", "extension", "wes_confirmed", "without_platform", "joint")}
     # Known links only. The slices use different builds and lack fingerprint markers.
     runs = dict(
         ont=dict(role="normal", assay="WGS", platform="ONT", extraction="o", covered_sites=0),
@@ -42,8 +42,8 @@ def score(samples, labels, directory):
             if not truth:
                 continue
             x, y = ont[g], wes[g]
-            # Omit platform information to reproduce the earlier combination rule.
-            previous = _decide(dict(runs, ont=dict(runs["ont"], platform="other")), dict(ont=x, wes=y))
+            # Measure the effect of hiding ONT platform metadata under the current rules.
+            masked = _decide(dict(runs, ont=dict(runs["ont"], platform="other")), dict(ont=x, wes=y))
             joint = _decide(runs, dict(ont=x, wes=y))
             before = x["status"] != "tied" and set(x["calls"]) == truth
             for arm, calls in (
@@ -51,12 +51,12 @@ def score(samples, labels, directory):
                 ("wes", y["calls"]),
                 ("extension", ont_extension(x)),
                 ("wes_confirmed", ont_extension(x, y)),
-                ("previous_joint", previous["calls"]),
+                ("without_platform", masked["calls"]),
                 ("joint", joint["calls"]),
             ):
                 status = y["status"] if arm == "wes" else x["status"]
-                if arm == "previous_joint":
-                    status = previous["status"]
+                if arm == "without_platform":
+                    status = masked["status"]
                 if arm == "joint":
                     status = joint["status"]
                 exact = status != "tied" and set(calls) == truth

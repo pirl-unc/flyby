@@ -14,7 +14,6 @@ from .common import alignment, open_text, validate_build
 from .hla import (
     _allele_names,
     _counting_panel,
-    _word_array,
     alignment_regions,
     count_allele_reads_from_bam,
     count_allele_reads_from_sequences,
@@ -24,6 +23,7 @@ from .hla import (
     iter_bam_region_sequences,
     normalize_allele,
 )
+from .hla_index import LocusIndex, _reference_words
 from .hla_pairs import read_evidence, read_pair
 from .hla_ranking import Ranking
 from .loci import GeneIntervals
@@ -220,17 +220,6 @@ def _best_pair(
     return {family[a]: a for a in winner if family[a] in shared}
 
 
-@lru_cache(maxsize=8)
-def _reference_words(panel: tuple[tuple[str, str], ...], k: int) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
-    """Cache only reference content. Each allele is a list of indices into the locus dictionary."""
-    unique = [np.unique(_word_array(seq, k)) for _, seq in panel]
-    words = np.unique(np.concatenate(unique))
-    indices = tuple(np.searchsorted(words, row).astype(np.int32) for row in unique)
-    for array in (words, *indices):
-        array.flags.writeable = False
-    return words, indices
-
-
 def _observations(sequences: Iterable[str], relevant: set[int], k: int) -> tuple[Counter[int], list[str]]:
     """Count each word once per read. Group identical reads in bounded, sample-local batches."""
     observed: Counter[int] = Counter()
@@ -350,7 +339,7 @@ def _rna_pair(
 
 def infer_hla_candidates(
     sequences: Iterable[str],
-    references: Mapping[str, str],
+    references: Mapping[str, str] | LocusIndex,
     *,
     min_reads: int = 3,
     k: int = 21,
@@ -375,14 +364,24 @@ def infer_hla_candidates(
     if min_reads < 1 or not 1 <= k <= 31:
         raise ValueError("Expected positive min_reads and k in [1, 31]")
     grouped: dict[str, list[str]] = defaultdict(list)
-    for allele in sorted(references):
-        grouped[normalize_allele(allele)[1]].append(allele)
+    index = None
+    if isinstance(references, LocusIndex):
+        if k != 21:
+            raise ValueError("The class I index requires 21-mers")
+        index = references
+        references = index.references
+        grouped[index.gene] = list(references)
+    else:
+        for allele in sorted(references):
+            grouped[normalize_allele(allele)[1]].append(allele)
     indexes = {}
     shared: set[int] = set()
     relevant: set[int] = set()
     linked = (rna or genomic) and len(grouped) == 1 and k == 21 and next(iter(grouped)) in CLASS_I
     for gene, alleles in grouped.items():
-        indexes[gene] = _reference_words(tuple((a, references[a]) for a in alleles), k)
+        indexes[gene] = (
+            (index.words, index.indices) if index else _reference_words(tuple((a, references[a]) for a in alleles), k)
+        )
         if linked:
             continue
         keys = set(indexes[gene][0].tolist())
@@ -408,6 +407,7 @@ def infer_hla_candidates(
             wes=wes,
             ranking=ranking,
             rescue=rescue,
+            family_data=index.families if index else None,
         )
         if pair is not None:
             return {a: references[seq] for a, seq in sorted(pair.items())}

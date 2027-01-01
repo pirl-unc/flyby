@@ -215,7 +215,6 @@ def build_parser() -> argparse.ArgumentParser:
     rank.add_argument("--hla-fasta", help="Genomic HLA panel for DNA or coding panel for RNA.")
     rank.add_argument("--limit", type=int, default=5, help="Sets per list per gene (1 to 25).")
     rank.add_argument("--rescue", action="store_true", help="Test the experimental short-read WES HLA-B support rule.")
-    rank.add_argument("--realign", action="store_true", help="Recheck close short-read WES HLA-B pairs with edlib.")
     rank.add_argument("--extend-ont", action="store_true", help="Test a screened second allele on ONT WGS.")
     rank.add_argument("--calibration", help="Matched short-read WES reliability table.")
     rank.add_argument("-o", "--output", help="Write ranking JSON here (default stdout).")
@@ -228,6 +227,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     patient.add_argument("--genomic-hla-fasta", help="Optional genomic HLA FASTA for patient DNA.")
     patient.add_argument("--coding-hla-fasta", help="Optional coding HLA FASTA for patient RNA.")
+    for command in (rank, patient):
+        command.add_argument(
+            "--realign", action="store_true", help="Recheck selected short-read WES and WGS HLA-B pairs with edlib."
+        )
+        command.add_argument("--hla-cache", help="Directory for reusable class I reference indexes.")
     patient.add_argument("--manifest", required=True, help="Patient YAML with visits, specimens and runs.")
     patient.add_argument("--sites-vcf", required=True, help="Build-matched marker VCF with INFO/AF.")
     patient.add_argument("--max-sites", type=int, default=1000, help="Maximum number of markers (default 1000).")

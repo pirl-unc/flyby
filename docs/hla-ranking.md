@@ -47,11 +47,30 @@ without a ranked result.
   null confidence. Matching those fields cannot guarantee transportability
   to another capture kit, disease state or population.
 
+## Reuse a reference index
+
+```sh
+flyby rank-hla --bam genome.bam --assay wgs --platform short \
+  --hla-cache "$HOME/.cache/flyby/hla" --realign -o ranked.json
+```
+
+Pass `hla_cache=...` to `rank_hla` or `profile_patient` in Python. The first run
+builds one local NumPy archive per requested locus. Later processes verify
+the input FASTA digest and reuse the normalized sequences, family weights
+and 21-mer index. The key includes the index format and mhcgnomes version.
+Changing a reference creates a new index. Archives contain the reference
+data, never sample observations. Use a trusted writable directory, protect
+it like the FASTA itself and remove unused archives to reclaim space.
+The three genomic archives for IPD 3.65.0 used about 328 MiB here.
+Truncated archives are rebuilt. Each write uses a temporary file in the
+destination directory and atomic replacement. Without this option the
+reference cache lasts only for the current process.
+
 ## Recheck uncertain calls
 
-The two experimental checks in 0.2.29 preserve the baseline `calls`, `status`
+The experimental checks preserve the baseline `calls`, `status`
 and ranked lists. Inspect the nested result before using a proposed change.
-Neither check supplies a calibrated probability. See the [evaluation](evidence-cycle.md#results-in-0229).
+Neither check supplies a calibrated probability. See [0.2.29](evidence-cycle.md#results-in-0229) and [0.2.30](multimodal-hla.md).
 
 ```sh
 python -m pip install 'flyby[realign]'
@@ -59,7 +78,7 @@ flyby rank-hla --bam exome.bam --assay wes --platform short --realign -o exome.j
 flyby rank-hla --bam genome.bam --assay wgs --platform ont --extend-ont -o genome.json
 ```
 
-- `loci.HLA-B.realignment` reopens the WES interval only for two to ten
+- `loci.HLA-B.realignment` reopens the WES interval for two to ten
   eligible pairs within 0.005 of the best score. It skips singletons and
   larger ties. For each pair, use the best passing template combination
   from the first search. Search both orientations on each reference by
@@ -75,6 +94,17 @@ flyby rank-hla --bam genome.bam --assay wgs --platform ont --extend-ont -o genom
   fragment can be decisive. The nested list reports the full small set
   regardless of the displayed baseline limit. Do not combine this option
   with `--rescue` or calibration.
+- In 0.2.30 short-read WGS and WES at HLA-B have
+  a second trigger. After collapsing passing template pairs, find the
+  unique best set by unadjusted sequence score across **all** eligible
+  sets before applying the display limit. It must share one name with a
+  uniquely ranked pair, explain at least three more fragments and cover at
+  least one additional weighted word. Compare these two pairs directly.
+  WGS uses this trigger alone. WES uses it only with one set in the
+  original 0.005 window. The same edit-margin rule applies. The nested
+  result records `basis` as `sequence_evidence` and includes the challenger.
+  WES links mates within the interval. WGS uses separate read ends.
+  This check can introduce errors and remains opt-in.
 - `ont_extension` is available at each locus for ONT WGS. A singleton can
   gain a second allele only if the unique leading rejected pair contains
   the original name, adds 0.10 score, explains two additional weighted

@@ -420,8 +420,9 @@ the 55 new exomes. Require at least one labeled locus and take the first
 eligible donor per family in lexical order. The [matched set](hla_vienna_matched.tsv)
 instead requires a prior exome and excludes previous long-read donors.
 The paired benchmark reuses registered exomes with known donor IDs. It
-calls the joint decision function directly. The previous rule is replayed
-with an unspecified WGS platform to disable the ONT-specific branch.
+calls the joint decision function directly. The `without_platform` arm masks the ONT
+platform to disable the platform-specific branch. For the historical
+combination rule use commit `ce49d47`.
 The reported gains and losses use ONT alone as the comparator.
 
 ```sh
@@ -442,3 +443,55 @@ that never reach the numerical fit.
 ```sh
 python -m benchmarks.mixtures --sites 500 --depth 40 --repeats 500 --seed 250126
 ```
+
+## Matched genomic libraries
+
+Use `samtools`, an editable checkout with `.[realign]`, the GRCh38 full
+analysis set plus decoy HLA and the [registered slices](hla_multimodal.tsv).
+Keep the prediction directory separate for each version. Use the same
+IPD 3.65.0 genomic reference, typing table and CIWD catalog throughout.
+The examples use a local reference and two cached public tables. The
+prepare step reads indexed intervals over the network. Calling is offline
+and never opens the labels.
+
+```sh
+data=out/multimodal
+ref=/path/to/GRCh38_full_analysis_set_plus_decoy_hla.fa
+python - <<'PY'
+from pathlib import Path
+import datacache
+from benchmarks.donors import CIWD, TYPES
+from flyby.hla import fetch_imgt_hla_fasta
+data = Path("out/multimodal")
+data.mkdir(exist_ok=True, parents=True)
+for name, url in [("truth.tsv", TYPES), ("ciwd.csv", CIWD)]:
+    if not (data / name).exists():
+        datacache.fetch_file(url, destination=str(data / name))
+if not (data / "hla_gen.fasta").exists():
+    (data / "hla_gen.fasta").symlink_to(fetch_imgt_hla_fasta("3650", genomic=True).resolve())
+PY
+for group in new additional paired vienna long catalog; do
+  python -m benchmarks.hla_multimodal prepare "$group" "$data" out/ranks --reference "$ref"
+  python -m benchmarks.hla_multimodal call "$group" "$data" out/ranks
+  python -m benchmarks.hla_multimodal score "$group" "$data" out/ranks
+done
+python -m benchmarks.hla_multimodal score paired "$data" out/ranks --include ont wes
+python -m benchmarks.hla_multimodal score long "$data" out/ranks --include hifi wgs wes
+```
+
+The new group retained one donor per unused pedigree with a resolved
+class I locus and an available high-coverage Illumina genome, ordered by
+SHA-256 of `flyby30` plus donor ID. Exclude earlier benchmark families
+and the catalog follow-up. The additional group pairs 106 earlier exomes
+with new genomes. The paired and Vienna groups reuse previously studied
+ONT libraries. The long group uses prior long-read donors with both
+short-read assays, one per family. The catalog group targets non-common
+CIWD names including donors with partial labels. Use the frozen manifest
+for membership. Historical selection preceded the duplicate-label fix.
+
+Score with known donor links and one assumed independent extraction per
+assay. Use the same two or three inputs across comparisons. Unresolved
+truth is excluded. A tied independent prediction fails exactness unless
+a recheck explicitly resolves it. `joint_gains` and `joint_losses` are
+paired changes relative to that row's method. CIWD counts measure
+two-field names recovered at resolved loci. See [results and limits](../docs/multimodal-hla.md).

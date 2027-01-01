@@ -87,9 +87,11 @@ low coverage, trace signal and well-covered zero counts across visits.
 See [patient evidence](docs/patient.md#directional-dna-mixture-screening).
 
 For single-library [HLA ranking](docs/hla-ranking.md), try
-`--realign` for short-read WES HLA-B or `--extend-ont` for ONT genomes.
+`--realign` for HLA-B in short-read WES or WGS, or `--extend-ont` for ONT genomes.
 Both retain the original calls and report experimental alternatives.
-See the [accuracy, runtime and limitations](docs/evidence-cycle.md#results-in-0229).
+Use `--hla-cache /path/to/index` on repeated `rank-hla` and `patient --joint-hla`
+runs to reuse the reference across processes. See the [matched DNA evaluation](docs/multimodal-hla.md).
+See also the [earlier benchmarks](docs/evidence-cycle.md#results-in-0229).
 
 ### Choose inputs
 
@@ -117,7 +119,7 @@ Install only the extras you need, for example `python -m pip install -e '.[bam,p
 | Extra | Purpose |
 |---|---|
 | `bam` | Pysam for indexed BAM, CB barcodes, pileups and FASTQ |
-| `realign` | Pysam and edlib for selective WES HLA-B realignment |
+| `realign` | Pysam and edlib for selective genomic HLA realignment |
 | `rna` | Expanded Pirlygenes marker panels and Ensembl gene index |
 | `completion` | Shell completion via argcomplete |
 | `trufflepig` | Optional external RNA decomposition and reference-calibrated tumor content |

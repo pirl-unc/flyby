@@ -12,6 +12,7 @@ class Ranking:
     limit: int = 5
     report: dict = field(default_factory=dict)
     templates: list[tuple[str, str]] = field(default_factory=list, init=False, repr=False)
+    challenger: tuple[dict, tuple[str, str]] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 1 <= self.limit <= 25:
@@ -60,6 +61,22 @@ class Ranking:
             if not valid[a, b]:
                 result["reason"] = "support" if not supported[a, b] or word_gain[a, b] < 8 else "score"
             return result
+
+        # Search all passing two-field sets before truncating the display.
+        # Revisit a prior-sensitive substitution only if one pair wins on
+        # sequence evidence alone and improves *both* measured components.
+        self.challenger = None
+        if templates is not None and i[lead] != j[lead]:
+            other = passing[np.argmax(data[passing])]
+            a, b = i[other], j[other]
+            if (
+                a != b
+                and reads[a, b] >= reads[i[lead], j[lead]] + 3
+                and words[a, b] >= words[i[lead], j[lead]] + 1
+                and np.count_nonzero(data[passing] >= data[other] - 1e-8) == 1
+                and set(entry(other)["alleles"]) & set(entry(lead)["alleles"])
+            ):
+                self.challenger = entry(other), (templates[a], templates[b])
 
         gap = float(best - score[i[passing[1]], j[passing[1]]]) if len(passing) > 1 else None
         self.report = dict(

@@ -212,6 +212,7 @@ def read_pair(
     wes: bool = False,
     ranking: Ranking | None = None,
     rescue: bool = False,
+    family_data: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, str] | None:
     """Rank one or two templates. None requests the original sparse-data path."""
     sizes = np.array([len(x) for x in indices])
@@ -223,7 +224,7 @@ def read_pair(
     if hits.max() < typical * (0.75 if rna else 0.25):
         return None
     weight = np.sqrt(np.minimum(1, depth / scale)) * solid
-    names, diversity = _families(tuple((a, references[a]) for a in alleles))
+    names, diversity = family_data or _families(tuple((a, references[a]) for a in alleles))
     # Genomic entries have different flanks and capture footprints. Only
     # compare completeness to a typical length for spliced coding sequences.
     cost = np.zeros(len(indices))

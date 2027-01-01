@@ -22,13 +22,20 @@ HG002 = ("01:01", "26:01", "35:08", "38:01", "04:01", "12:03")
 
 
 def load_truth(path):
+    """Repeated donors can have separate records for class I and class II."""
+    labels = {}
     with path.open() as handle:
-        rows = {d: fields for d, _, *fields in csv.reader(handle, delimiter=" ")}
-    rows["HG002"] = HG002
-    return {
-        d: {gene: resolved_pair(gene, fields[i * 2 : i * 2 + 2]) for i, gene in enumerate(GENES)}
-        for d, fields in rows.items()
-    }
+        for donor, _, *fields in csv.reader(handle, delimiter=" "):
+            row = labels.setdefault(donor, dict.fromkeys(GENES))
+            for i, gene in enumerate(GENES):
+                pair = resolved_pair(gene, fields[2 * i : 2 * i + 2])
+                if not pair:
+                    continue
+                if row[gene] and row[gene] != pair:
+                    raise ValueError(f"Conflicting resolved labels for {donor} {gene}")
+                row[gene] = pair
+    labels["HG002"] = {g: resolved_pair(g, HG002[2 * i : 2 * i + 2]) for i, g in enumerate(GENES)}
+    return labels
 
 
 def validate(path, row):

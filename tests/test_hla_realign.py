@@ -84,7 +84,13 @@ def test_recheck_skips_distant_or_too_many_pairs_without_reading():
     for rows in ([row, dict(row, score=0.8)], [row] * 11, [row, dict(row, alleles=["a"])]):
         locus = dict(status="pair", calls=["a", "b"], alternatives=rows)
         assert recheck(locus, [], {}, unavailable())["status"] == "skipped"
-    for kwargs in (dict(assay="wgs"), dict(rescue=True), dict(calibration="bad"), dict(genes=["HLA-C"])):
+    for kwargs in (
+        dict(assay="rna"),
+        dict(platform="ont"),
+        dict(rescue=True),
+        dict(calibration="bad"),
+        dict(genes=["HLA-C"]),
+    ):
         with pytest.raises(ValueError, match="Realignment"):
             rank_hla("missing.bam", **dict(dict(assay="wes", platform="short", realign=True), **kwargs))
 

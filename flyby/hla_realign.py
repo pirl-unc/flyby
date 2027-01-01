@@ -1,4 +1,4 @@
-"""Bounded, exploratory recheck of close short-read HLA-B exome pairs."""
+"""Bounded, exploratory recheck of ambiguous short-read genomic pairs."""
 
 from __future__ import annotations
 
@@ -43,19 +43,54 @@ def _distance(query: str, target: str, align) -> int:
     return best
 
 
+def _distance_lookup(refs: list[str], align):
+    """Index placements once. Equal windows in related templates need only one alignment."""
+    width = 16
+    positions = {}
+    for i, target in enumerate(refs):
+        for pos in range(len(target) - width + 1):
+            positions.setdefault(target[pos : pos + width], []).append((i, pos))
+
+    @lru_cache(maxsize=4096)
+    def distances(end: str) -> np.ndarray:
+        if len(end) < 4 * width:
+            return np.array([_distance(end, ref, align) for ref in refs])
+        best = [4] * len(refs)
+        for strand in (end, end.translate(_COMPLEMENT)[::-1]):
+            # Four disjoint seeds guarantee a placement for up to three edits.
+            # Account for at most three bases of drift from any matching seed.
+            starts = {
+                (i, pos - offset)
+                for offset in range(0, 4 * width, width)
+                for i, pos in positions.get(strand[offset : offset + width], ())
+            }
+            edits = {}
+            for i, start in starts:
+                if not best[i]:
+                    continue
+                window = refs[i][max(0, start - 3) : start + len(end) + 3]
+                if window not in edits:
+                    if strand in window:
+                        edits[window] = 0
+                    else:
+                        distance = align(strand, window, mode="HW", k=3)["editDistance"]
+                        edits[window] = distance if distance >= 0 else 4
+                best[i] = min(best[i], edits[window])
+        return np.array(best)
+
+    return distances
+
+
 def _losses(fragments: Iterable[str], pairs: list[tuple[str, str]]) -> tuple[int, list[int]]:
     """Both ends must fit one template. Cap each fragment's excess cost at two."""
     try:
         align = import_module("edlib").align
     except ImportError as exc:
-        raise ImportError("Install flyby[realign] for exome realignment") from exc
+        raise ImportError("Install flyby[realign] for genomic realignment") from exc
     refs = list(dict.fromkeys(t for pair in pairs for t in pair))
     indices = np.array([[refs.index(t) for t in pair] for pair in pairs])
 
-    @lru_cache(maxsize=4096)
-    def distances(end: str) -> np.ndarray:
-        return np.array([_distance(end, ref, align) for ref in refs])
-
+    distances = _distance_lookup(refs, align)
     losses = np.zeros(len(pairs), dtype=np.int64)
     informative = 0
     for fragment in fragments:
@@ -76,7 +111,13 @@ def _losses(fragments: Iterable[str], pairs: list[tuple[str, str]]) -> tuple[int
 
 
 def recheck(
-    locus: dict, templates: list[tuple[str, str]], references: Mapping[str, str], fragments: Iterable[str]
+    locus: dict,
+    templates: list[tuple[str, str]],
+    references: Mapping[str, str],
+    fragments: Iterable[str],
+    *,
+    challenger: tuple[dict, tuple[str, str]] | None = None,
+    wes: bool = True,
 ) -> dict:
     """Keep the original result separate. A singleton or a large tie is never extended."""
     result = dict(status="skipped", calls=locus["calls"], informative_fragments=0, alternatives=[])
@@ -84,7 +125,15 @@ def recheck(
         return result
     rows = locus["alternatives"]
     close = [i for i, row in enumerate(rows) if rows[0]["score"] - row["score"] <= MAX_GAP]
-    if not 2 <= len(close) <= MAX_PAIRS or any(len(rows[i]["alleles"]) != 2 for i in close):
+    if not wes or len(close) == 1:
+        if not challenger or locus["status"] != "pair":
+            return result
+        row, template = challenger
+        rows = [rows[0], row]
+        templates = [templates[0], template]
+        close = [0, 1]
+        result.update(basis="sequence_evidence", challenger=row)
+    elif len(close) > MAX_PAIRS or any(len(rows[i]["alleles"]) != 2 for i in close):
         return result
     pairs = [(references[templates[i][0]], references[templates[i][1]]) for i in close]
     count, losses = _losses(fragments, pairs)

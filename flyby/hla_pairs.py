@@ -11,9 +11,9 @@ from .hla import _word_windows, normalize_allele
 from .hla_ranking import Ranking
 
 
-def _batch_hits(batch: list[str], lookup: dict[int, int]) -> Iterable[list[int]]:
+def _batch_hits(batch: list[str], lookup: dict[int, int], k: int = 21) -> Iterable[list[int]]:
     """Encode once per batch. The N separators invalidate boundary words."""
-    words, valid = _word_windows("N".join(batch), 21)
+    words, valid = _word_windows("N".join(batch), k)
     ends = np.cumsum([len(seq) + 1 for seq in batch])
     bounds = np.searchsorted(np.flatnonzero(valid), ends)
     codes = words[valid].tolist()
@@ -26,8 +26,12 @@ def _batch_hits(batch: list[str], lookup: dict[int, int]) -> Iterable[list[int]]
         left = right
 
 
-def read_evidence(sequences: Iterable[str], words: np.ndarray) -> tuple[np.ndarray, Counter[bytes], list[str]]:
+def read_evidence(
+    sequences: Iterable[str], words: np.ndarray, *, k: int = 21
+) -> tuple[np.ndarray, Counter[bytes], list[str]]:
     """Count a word once per read and retain linkage for the pair search."""
+    if not 1 <= k <= 31:
+        raise ValueError("Expected 1 to 31 bases per word")
     lookup = {w: i for i, w in enumerate(words.tolist())}
     depth = np.zeros(len(words), dtype=np.int64)
     signatures: Counter[bytes] = Counter()
@@ -37,7 +41,7 @@ def read_evidence(sequences: Iterable[str], words: np.ndarray) -> tuple[np.ndarr
 
     def flush() -> None:
         eligible: set[str] = set()
-        for seq, hits in zip(repeats, _batch_hits(list(repeats), lookup), strict=True):
+        for seq, hits in zip(repeats, _batch_hits(list(repeats), lookup, k), strict=True):
             if not hits:
                 continue
             count = repeats[seq]

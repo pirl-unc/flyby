@@ -330,3 +330,23 @@ done
 python -m benchmarks.hla_validation call "$data" out/rescue --split evaluation --rescue
 python -m benchmarks.hla_validation score "$data" out/rescue --split evaluation
 ```
+
+## Independent HLA-B word-length test
+
+Start with the `out/validation` data directory from ranked validation.
+Use the [60-donor manifest](hla_b.tsv). It has one donor per family and
+no families from the previously tested exomes, long reads or matched
+cohorts. We required resolvable two-field HLA-B labels, phase 3 coverage
+and a documented pedigree. We sorted available samples by SHA-256 of
+`flyby-26-` followed by the sample ID. Other loci may lack labels.
+
+```sh
+python -m benchmarks.hla_b prepare out/validation out/b-comparison
+python -m benchmarks.hla_b call out/validation out/b-comparison
+python -m benchmarks.hla_b score out/validation out/b-comparison
+```
+
+This experiment runs all three lengths so that results from each can
+be compared on identical fragments. The 15- and 31-base arms return no
+call if linked scoring is unavailable. The 21-base arm uses standard
+discovery including its sparse fallback. See [results](../docs/hla-ranking.md#hla-b-using-alternative-word-lengths).

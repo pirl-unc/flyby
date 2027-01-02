@@ -46,6 +46,27 @@ def _profile(n: np.ndarray, k: np.ndarray, freq: np.ndarray) -> np.ndarray:
     return profile
 
 
+def _frequency_trend(n, k, freq, chrom):
+    """One-sided score for discordance increasing with population frequency.
+
+    A uniform error also produces small discordant counts. Condition on
+    their observed mean and ask if they preferentially occur at common
+    discordant alleles, downweighting high depth and excluding outliers.
+    """
+    use = k <= 0.25 * n
+    if len(set(chrom[use & (k >= 2)])) < 3:
+        return 0.0
+    depth = np.minimum(n[use], 100)
+    alt = k[use] * (depth / n[use])
+    f = freq[use]
+    rate = alt.sum() / depth.sum()
+    centered = f - np.average(f, weights=depth)
+    variance = rate * (1 - rate) * (centered**2 @ depth)
+    if variance < 1e-8:
+        return 0.0
+    return float(centered @ (alt - rate * depth) / np.sqrt(variance))
+
+
 def estimate_mixture(sites: list[Variant], af: np.ndarray, normal: np.ndarray, target: np.ndarray) -> dict:
     """Screen for unrelated DNA in target, assuming a clean, same-source normal."""
     depth, alt = normal.T
@@ -80,8 +101,13 @@ def estimate_mixture(sites: list[Variant], af: np.ndarray, normal: np.ndarray, t
     status = "no_clear_signal"
     if signal:
         status = "possible_mixture" if interior else "at_upper_limit"
+    trend = _frequency_trend(n, k, freq, chrom)
+    if not signal and gain >= 1.5 and trend >= 3:
+        # A review trigger only. Never give weak signals a numerical estimate.
+        status = "trace_mixture"
     return dict(
         summary,
+        frequency_score=round(trend, 4),
         status=status,
         fraction=float(_FRACTIONS[best]) if interior else None,
         support_range=[float(support[0]), float(support[-1])] if interior else None,

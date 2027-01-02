@@ -10,7 +10,7 @@ source .venv/bin/activate
 ./test.sh
 ```
 
-Use a feature branch and bump `flyby/version.py` for every PR. Run the [example](README.md#try-it) and check both the NumPy path and a working Parakeet backend for numerical changes. CI exercises Python 3.11 through 3.14. Install the optional RNA and single-cell extras for full input coverage. Local tests also exercise Magnetar and Vaxrank readers when installed.
+Use a feature branch and bump `flyby/version.py` for every PR. Run the [example](README.md#start-with-one-specimen) and check both the NumPy path and a working Parakeet backend for numerical changes. CI exercises Python 3.11 through 3.14. Install the optional RNA and single-cell extras for full input coverage. Local tests also exercise Magnetar and Vaxrank readers when installed.
 
 Build and inspect distributions in a clean release environment. Keep earlier Ponder artifacts separate.
 

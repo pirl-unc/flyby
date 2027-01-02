@@ -1,6 +1,6 @@
 # Shared HLA evidence
 
-For the safeguards introduced in 0.2.32, see [adding RNA and long reads](hla-reliability.md).
+For the current model and its safeguards, see [adding RNA and long reads](hla-reliability.md).
 
 Use `--joint-hla shared` to test the same candidate HLA-A, B and C genotypes
 against the fragments in each identity-verified library. A normal genome
@@ -17,7 +17,7 @@ flyby patient --manifest patient.yaml --sites-vcf panel.vcf.gz \
 Install `flyby[realign]` for the optional HLA-B recheck. For the Python API
 use `profile_patient(manifest, sites_vcf, joint_hla="shared")`.
 The same [manifest, fingerprint and mixture checks](patient.md) apply.
-A single run, possible mixture, insufficient comparison or incompatible
+By default a single run, possible mixture, insufficient comparison or incompatible
 donor blocks joint calling before HLA reference access. The patient path
 requires a common build and normal DNA. A cutoff via `--as-of-day` applies
 before discovery. Only representatives contribute, with no substitution

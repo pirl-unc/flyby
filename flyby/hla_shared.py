@@ -11,7 +11,7 @@ import numpy as np
 from .hla import normalize_allele
 from .hla_pairs import FragmentEvidence, _fragment_classes, _unpack
 
-MODEL = "flyby-shared-v2"
+MODEL = "flyby-shared-v3"
 MAX_NAMES = 64
 TIE = 1e-8
 
@@ -235,6 +235,39 @@ def _protect_agreement(decision, runs, loci, projections):
             and all(k in primary or runs[k]["source"] == "rna" for k in keys)
         ):
             reason = "replicated_allele"
+    # RNA expression and suffix aliases are not independent genomic evidence.
+    # Keep a ranked normal observation if only transcripts suggest a new
+    # expression suffix, or no ranked transcript supports the replacement.
+    if (
+        reason is None
+        and all(runs[k]["source"] == "rna" for k in extra)
+        and any(loci[k]["status"] in ("single", "pair") for k in primary)
+        and all(loci[k]["status"] in ("single", "pair", "fallback") for k in primary)
+    ):
+        added = set(decision["calls"]).difference(original)
+        ranked = [k for k in extra if loci[k]["status"] in ("pair", "single")]
+        if added and any(name.endswith(("N", "L", "S", "C", "A", "Q")) for name in added):
+            reason = "rna_expression_suffix"
+        elif added and (
+            not ranked or (len(original) == 2 and not any(loci[k]["calls"] == decision["calls"] for k in ranked))
+        ):
+            reason = "rna_unconfirmed_change"
+        elif decision["status"] == "insufficient_normal_support" and len(original) == 1:
+            if all(
+                loci[k]["status"] == "fallback" or (loci[k]["status"] == "single" and not loci[k]["evidence_tie"])
+                for k in primary
+            ):
+                reason = "partial_dna_only"
+        if reason:
+            return dict(
+                decision,
+                calls=original,
+                status="normal_only" if len(original) == 2 else "partial_normal",
+                model_calls=decision["calls"],
+                model_status=decision["status"],
+                changed=original != decision["normal_calls"],
+                review_reasons=[*decision["review_reasons"], reason],
+            )
     if reason is None:
         return decision
     decision["review_reasons"].append(reason)
@@ -257,6 +290,25 @@ def review(decision, runs, loci):
     if decision["alternatives"][0]["model_weight"] < 0.95:
         reasons.append("competing_model_weight")
     keys = decision["leader_support"]
+    if any(loci[k].get("evidence_tie") and runs[k]["source"] == "normal" for k in keys):
+        reasons.append("library_evidence_tie")
+    # Large unexplained read fractions can coexist with near-unit weight
+    # when the correct sequence is missing from the tested alternatives.
+    for k, support in keys.items():
+        if runs[k]["technology"] != "short" or not support:
+            continue
+        total = sum(support[f] for f in ("first_only", "second_only", "both", "neither"))
+        # Compare to the nominal error floor plus two sampling deviations.
+        # RNA has additional transcript and mapping noise. This is a review
+        # screen only, since linked observations need not be independent.
+        rate = 0.01
+        if runs[k]["source"] == "rna":
+            # Allow even the largest background term in the likelihood grid.
+            rate += (1 - rate) * 0.05
+        bound = rate * total + 2 * np.sqrt(rate * (1 - rate) * total)
+        if total >= 100 and support["neither"] > bound:
+            reasons.append("unexplained_fragments")
+            break
     pairs = {tuple(loci[k]["calls"]) for k in keys if loci[k]["status"] == "pair"}
     if tuple(decision["calls"]) not in pairs:
         reasons.append("no_independent_pair")

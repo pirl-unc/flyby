@@ -31,6 +31,17 @@ def _table(rows):
 def _somatic_summary(result):
     somatic = result["somatic"]
     lines = ["", f"Somatic markers   {len(somatic['markers'])}   {somatic['status'].replace('_', ' ')}"]
+    for comparison in somatic.get("visit_comparisons", [])[:8]:
+        a, b = comparison["days"]
+        for row in comparison["comparisons"][:8]:
+            metrics = []
+            if sv := row.get("breakpoints"):
+                metrics.append(f"{sv['shared_exact']} shared breakpoint coordinates")
+            if cn := row.get("copy_number"):
+                metrics.append(f"{cn['allele_specific_changed_bp']}/{cn['compared_bp']} bp with different CN")
+            if expr := row.get("expression"):
+                metrics.append(f"{expr['shared_genes']} genes compared")
+            lines.append(f"d{a} to d{b}   " + "   ".join(metrics))
     pairs = somatic.get("tumor_dna_pairs", [])
     if not pairs:
         return lines
@@ -100,6 +111,8 @@ def _hla_table(report, *, joint):
                 notes.append(f"{gene}   recheck suggests {' / '.join(row['realignment']['calls'])}")
         names = " / ".join(a.removeprefix(gene + "*") for a in calls)
         rows.append((gene, names or "-", status.replace("_", " "), "yes" if review else "-"))
+        if joint and (confidence := row.get("confidence")):
+            notes.append(f"{gene}   {confidence['correct']}/{confidence['total']} exact in calibration group")
         if reasons := row.get("review_reasons"):
             labels = {
                 "competing_model_weight": "competing genotypes",
@@ -110,6 +123,12 @@ def _hla_table(report, *, joint):
                 "independent_pair_agreement": "kept pair called by individual libraries",
                 "replicated_normal_pair": "kept pair confirmed by normal DNA",
                 "unranked_normal": "partial normal call confirmed by RNA",
+                "rna_expression_suffix": "RNA alone suggested an expression suffix",
+                "rna_unconfirmed_change": "no ranked RNA confirmation of the new pair",
+                "partial_dna_only": "retained partial DNA evidence",
+                "library_evidence_tie": "tied sequence evidence in normal DNA",
+                "unexplained_fragments": "many fragments support neither allele",
+                "shallow_ont_conflict": "shallow ONT conflicts with replicated DNA",
                 "prior_reversal": "reference credit changed the leader",
             }
             notes.append(f"{gene}   " + ", ".join(labels.get(reason, reason.replace("_", " ")) for reason in reasons))
@@ -149,6 +168,8 @@ def summary(command: str, result: dict) -> str:
                 lines.append("Possible DNA mixture. Review the per-pair mixture estimates.")
             else:
                 lines.append("Check the pairwise evidence before combining runs.")
+        if subset := result.get("verified_subset"):
+            lines.append(f"Using {len(subset['included'])} verified libraries. Excluded {len(subset['excluded'])}.")
         if joint := result.get("joint_hla"):
             label = "shared" if joint.get("model") else "consensus"
             status = joint["status"].replace("_", " ")

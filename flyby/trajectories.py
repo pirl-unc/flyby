@@ -10,6 +10,7 @@ from statistics import NormalDist
 
 import numpy as np
 
+from . import library_cache
 from .cn import AUTOSOMES
 from .common import MAX_NORMAL_VAF
 from .fingerprint import check_panel_build
@@ -17,6 +18,7 @@ from .libraries import RNA_ASSAYS
 from .models import Variant
 from .quality import normal_signal
 from .reads import _germline_records, pileup_counts
+from .visits import context
 
 _Z = NormalDist().inv_cdf(0.975)
 _MIN_ALT = 3
@@ -70,9 +72,13 @@ class _Tumor:
     lower: np.ndarray
     upper_zero: np.ndarray
     purity: float | None
+    single_copy: np.ndarray
+    max_copies: np.ndarray
+    known: np.ndarray
+    segmented: bool
 
 
-def _tumor(counts, markers, purity):
+def _tumor(counts, markers, purity, segments, sites, rows, key):
     n, k = np.array([counts.get(m, (0, 0)) for m in markers], dtype=np.float64).T
     depth = np.maximum(n, 1)
     f = k / depth
@@ -80,31 +86,55 @@ def _tumor(counts, markers, purity):
     # check should not depend on a noisy point estimate from the positive run.
     lower = (k + _Z**2 / 2 - _Z * np.sqrt(k * (1 - f) + _Z**2 / 4)) / (depth + _Z**2)
     upper = -np.expm1(np.log(0.05) / depth)
-    return _Tumor((n >= _MIN_DEPTH) & (k >= _MIN_ALT), (n > 0) & (k == 0) & (upper <= 0.05), lower, upper, purity)
+    supported = (n >= _MIN_DEPTH) & (k >= _MIN_ALT)
+    zero = (n > 0) & (k == 0) & (upper <= 0.05)
+    copies = np.ones_like(n)
+    known = np.ones(len(n), dtype=bool)
+    single_copy = np.full_like(n, (purity or 1.0) / 2)
+    if segments is not None:
+        known.fill(False)
+        for i, site in enumerate(sites):
+            segment = segments.find(site)
+            obs = rows[i]["runs"][key]
+            if segment is None:
+                obs["copy_number"] = None
+                continue
+            major, minor = segment.cn_major, segment.cn_minor
+            obs["copy_number"] = dict(major=major, minor=minor, subclonal=segment.subclonal_cn is not None)
+            if site.chrom not in AUTOSOMES or not major or segment.subclonal_cn is not None:
+                continue
+            known[i] = True
+            copies[i] = major
+            p = purity or 1.0
+            single_copy[i] = p / (2 * (1 - p) + p * segment.cn_total)
+            if purity and supported[i] and rows[i]["normal"] == "low_normal_support":
+                # Multiplicity sensitivity bounds, not a sampling confidence interval.
+                ccf = f[i] / single_copy[i]
+                obs["ccf_by_multiplicity"] = [float(ccf / major), float(ccf)]
+    return _Tumor(supported, zero, lower, upper, purity, single_copy, copies, known, segments is not None)
 
 
 def _limited(source, target, autosomal):
     """A zero must still be informative after dilution in the target DNA.
 
-    Assume one mutant copy in a diploid segment and unchanged tumor cell
-    fraction carrying the mutation. Unknown source purity defaults to 1,
-    giving the smallest projection. Retain the original rule if no target
-    purity was supplied. Never upgrade a low-depth result.
+    Project the lowest plausible positive clone fraction (up to major
+    copy multiplicity) onto one copy in the target. Unmeasured segments,
+    subclonal CN and complete deletions cannot resolve mutation loss.
     """
     if target.purity is None:
-        return np.zeros_like(autosomal)
-    baseline = source.purity or 1.0
-    projected = target.purity * (np.clip(source.lower, 0, baseline / 2) / baseline)
-    return ~autosomal | (target.upper_zero > projected)
+        return np.full_like(autosomal, source.segmented or target.segmented)
+    minimum = np.clip(source.lower / (source.single_copy * source.max_copies), 0, 1)
+    projected = target.single_copy * minimum
+    return ~autosomal | ~source.known | ~target.known | (target.upper_zero > projected)
 
 
-def _comparisons(rows, sites, tumors, runs, counts):
-    if len(tumors) < 2:
+def _comparisons(rows, sites, tumors, runs, counts, cn=None):
+    if len(tumors) < 2 and not cn:
         return
     markers = [row["marker"] for row in rows]
     eligible = np.array([row["normal"] == "low_normal_support" for row in rows])
     autosomal = np.array([site.chrom in AUTOSOMES for site in sites])
-    profiles = {k: _tumor(counts[k], markers, runs[k].get("purity")) for k in tumors}
+    profiles = {k: _tumor(counts[k], markers, runs[k].get("purity"), (cn or {}).get(k), sites, rows, k) for k in tumors}
     for left, right in combinations(tumors, 2):
         if runs[left]["specimen"] == runs[right]["specimen"]:
             continue
@@ -124,27 +154,36 @@ def _comparisons(rows, sites, tumors, runs, counts):
             neither_supported=int((eligible & ~either).sum()),
             excluded_normal=int((~eligible).sum()),
         )
-        if a.purity is not None or b.purity is not None:
+        if a.purity is not None or b.purity is not None or a.segmented or b.segmented:
             pair["purity_limited_markers"] = [markers[i] for i in np.flatnonzero(limited)]
         yield pair
 
 
-def track_markers(report, runs, root: Path, reference) -> dict:
+def track_markers(report, runs, root: Path, reference, directory=None) -> dict:
     """Keep all observations separate, including RNA and technical repeats."""
     if report["review_required"]:
         return dict(status="blocked_identity", markers=[])
+    cn, extra = context(report, runs, root)
     sources = _markers(runs, root)
     if not sources:
-        return dict(status="no_markers", markers=[])
+        return dict(status="no_markers", markers=[], **extra)
     sites = sorted(sources, key=lambda s: (s.chrom, s.pos, s.ref, s.alt))
     roles = {s["id"]: s["role"] for s in report["specimens"]}
     counts = {}
     normals, tumors = [], []
     for key, run in runs.items():
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
-        counts[key] = pileup_counts(
-            root / run["path"], sites, reference_filename=ref, biallelic_only=True, pseudobulk=run["assay"] == "scRNA"
-        ).get("bulk", {})
+        path = root / run["path"]
+        entry = library_cache.entry(directory, path, ref, run["assay"], run["build"], "markers")
+        known = library_cache.load(entry) or {}
+        missing = [s for s in sites if s.mutation_id not in known]
+        if missing:
+            fresh = pileup_counts(
+                path, missing, reference_filename=ref, biallelic_only=True, pseudobulk=run["assay"] == "scRNA"
+            ).get("bulk", {})
+            known.update({s.mutation_id: fresh.get(s.mutation_id, (0, 0)) for s in missing})
+            library_cache.save(entry, known)
+        counts[key] = known
         if run["assay"] not in RNA_ASSAYS:
             (normals if roles[run["specimen"]] == "normal" else tumors).append(key)
 
@@ -163,5 +202,5 @@ def track_markers(report, runs, root: Path, reference) -> dict:
             paired.append(replace(site, depth=depth, alt_count=alt, normal_depth=n, normal_alt=k))
         stats, warnings, _ = normal_signal(paired)
         checks.append(dict(tumor=tumor, normal=normal, **stats, warnings=warnings))
-    comparisons = list(_comparisons(rows, sites, tumors, runs, counts))
-    return dict(status="observed", markers=rows, tumor_dna_pairs=comparisons, normal_checks=checks)
+    comparisons = list(_comparisons(rows, sites, tumors, runs, counts, cn))
+    return dict(status="observed", markers=rows, tumor_dna_pairs=comparisons, normal_checks=checks, **extra)

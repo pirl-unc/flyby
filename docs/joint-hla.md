@@ -35,7 +35,7 @@ single-cell RNA](patient.md#one-entry-per-specimen). Select it with
 
 ## Safeguards and interpretation
 
-1. Flyby selects available runs before reading any alignment. Every included
+1. Flyby selects available runs before reading any alignment. By default, every included
    pair must match directly at independent autosomal sites. A conflict,
    possible mixture, relative pattern, inadequate overlap or a single run
    yields `blocked_identity` and empty loci. No HLA panel is opened. At

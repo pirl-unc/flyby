@@ -34,7 +34,7 @@ reader opens its own indexed alignment. Use `--workers 1` for serial I/O
 or reduce the count on shared storage. The Python API defaults to one
 reader. For parallel scans call `profile_patient(..., workers=4)` from a
 script guarded by `if __name__ == "__main__":`. No fingerprint files are
-written. Additional visits reuse each library’s genotype likelihoods
+written by default. Additional visits reuse each library’s genotype likelihoods
 within a run of the command.
 
 A zero exit code means a report was produced. Read `review_required` before
@@ -42,6 +42,83 @@ using it. It is true with fewer than two runs or when any comparison lacks
 a match. One pair can conflict even if both runs agree with a third.
 Comparisons are correlated. A second sequencing run of the same library is
 especially weak evidence for independent verification.
+
+## Compare tumor measurements
+
+With `--track-somatic`, add any of these fields to a run. A result becomes
+available with its alignment unless its own reporting day is supplied.
+
+| Run | Input | Optional date |
+|---|---|---|
+| Tumor DNA | `purity` | `purity_available_day` |
+| Tumor DNA | `cn_segments` | `cn_available_day` |
+| Tumor DNA | `sv_vcf` | `sv_available_day` |
+| Tumor DNA | `somatic_vcf` | `somatic_available_day` |
+| Tumor RNA or scRNA | `expression_tpm` | `expression_available_day` |
+
+Supply nonoverlapping 1-based inclusive segment TSVs with `chrom`, `start`,
+`end`, `cn_major` and `cn_minor`, as written by Flyby. For autosomal
+segments, one mutant copy present in all tumor cells has expected fraction
+`p / (2(1 − p) + p × total_CN)` at purity `p`. For supported, normal-screened
+SNVs, `ccf_by_multiplicity` gives estimates for major-copy and single-copy
+multiplicity. Values above one flag incompatible assumptions or sampling
+noise. The range describes multiplicity uncertainty only.
+
+For a one-sided SNV, Flyby projects a conservative lower estimate of
+the positive tumor cell fraction onto one copy in the other specimen.
+A missing segment in a supplied table, complete deletion, subclonal
+segment or unknown target purity with CN inputs makes the comparison
+inconclusive. A run without a segment table retains the diploid assumption.
+The affected markers appear in `purity_limited_markers`.
+
+`somatic.visit_comparisons` groups comparisons by specimen in collection
+order, even without SNVs. It reports base pairs with changed total or
+allele-specific copy number across jointly measured clonal autosomes,
+exact shared SV types and breakpoint coordinates, and the ten largest
+changes in log2(TPM + 1) among common genes within each RNA assay.
+Supply preselected somatic SVs and comparable gene TPM tables. Breakpoint
+orientation, gene expression changes due to cell composition and subclone
+ancestry remain unresolved. Different libraries stay separate.
+
+## Reuse verified evidence
+
+For repeated analyses add `--evidence-cache PRIVATE_DIR`. Use a private
+local directory per patient. Its contents include sensitive marker counts,
+HLA rankings and fragment signatures. Keep it separate from shared
+`--hla-cache` reference indexes. The cache is unencrypted. Restrict access
+and remove it when the case is complete.
+
+Flyby checks file identity, size and modification times of alignments,
+indexes and local CRAM references. It keys fingerprints by the selected
+panel and HLA by the reference digest and ranking settings. It recounts
+new somatic markers even in old libraries. It reruns identity checks and
+joint scoring on every invocation. Use a fresh directory if storage does
+not reliably record changes or if external CRAM sources change.
+
+With `--verified-subset`, a library with only insufficient comparisons can
+sit out joint HLA and somatic tracking. All other libraries must match
+each other directly. A conflict, mixture signal, other review flag or
+incomplete overlap among the remaining libraries still blocks integration.
+The full report keeps `review_required` true and lists the included and
+excluded run IDs under `verified_subset`. Single-library analyses remain
+available via `run` or `rank-hla`.
+
+For greater sensitivity to small DNA mixtures, try `--max-sites 6000`
+with a large, well-covered panel. This costs more on the first scan.
+`trace_mixture` triggers review without estimating a fraction. It requires a
+log10 likelihood gain of at least 1.5, a frequency trend score of at least
+3 and recurrent discordance on three chromosomes. The score tests whether
+discordant reads concentrate at markers where an unrelated donor is more
+likely to carry the discordant allele. Mapping bias can also produce a trend.
+
+At mean depth 40, 500 independent simulated panel markers flagged
+32/500 one-percent and 169/500 two-percent mixtures including traces,
+with two trace flags in 1,500 controls. At 6,000 markers the corresponding
+counts were 139/150 and 150/150 with no flags in 450 controls. The default
+1,000 markers flagged 54/300 and 209/300 with one trace in 900 controls.
+These simulations use independent sites and uniform errors. They cannot
+exclude contamination in real samples. Reproduce with
+`python -m benchmarks.mixtures --sites 6000 --depth 40 --seed 519372 --repeats 150`.
 
 ## One entry per specimen
 
@@ -325,7 +402,7 @@ Wilson interval on the positive run's allele fraction, divides by that
 run's purity (1 when unknown), caps at 0.5 and multiplies by the other
 run's purity. The one-sided 95% upper bound for the zero must be at or
 below that projection. The diploid model applies to autosomes. X markers
-are inconclusive under this check. The original 5% rule still applies
+are inconclusive under this check. Without segment inputs the original 5% rule still applies
 when the zero run lacks a purity estimate.
 
 This is a sensitivity check under unchanged tumor cell fraction with

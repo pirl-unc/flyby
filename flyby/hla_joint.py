@@ -279,6 +279,49 @@ def _compare_run(decision, locus):
     return dict(status=status, joint_only=sorted(joint - observed), run_only=sorted(observed - joint))
 
 
+def _replicated_conflict(runs, loci, decision, score):
+    """Keep a replicated DNA result separate from a shallow ONT disagreement."""
+    if decision["status"] != "normal_conflict":
+        return decision
+    normals = {k: v for k, v in runs.items() if v["source"] == "normal"}
+    primary = {k: v for k, v in normals.items() if v["technology"] in ("short", "hifi")}
+    other = normals.keys() - primary.keys()
+    if not other or len({(v["assay"], v["technology"]) for v in primary.values()}) < 2:
+        return decision
+    if not all(v.get("extraction") for v in primary.values()):
+        return decision
+    pairs = {tuple(loci[k]["calls"]) for k in primary}
+    if len(pairs) != 1 or any(
+        loci[k]["status"] != "pair" or loci[k].get("realignment", {}).get("status") == "revised" for k in primary
+    ):
+        return decision
+    pair = list(next(iter(pairs)))
+    # Completely disjoint calls can indicate a sample problem. Retain the veto.
+    if any(
+        normals[k]["technology"] != "ont"
+        or not set(pair).intersection(loci[k]["calls"])
+        or not loci[k].get("alternatives")
+        # Restrict this fallback to very shallow libraries (<10 fragments
+        # per allele on average). Even here the conflict remains visible.
+        or loci[k]["alternatives"][0].get("fragments", 20) >= 20
+        for k in other
+    ):
+        return decision
+    restricted = score(primary, _decide(primary, loci))
+    if restricted.get("basis") != "shared_fragments" or restricted["calls"] != pair:
+        return decision
+    return dict(
+        decision,
+        status="discordant_normal",
+        calls=pair,
+        changed=pair != decision["normal_calls"],
+        confirming_normals=sorted(primary),
+        discordant_runs=sorted(other),
+        model_status="normal_conflict",
+        review_reasons=["shallow_ont_conflict"],
+    )
+
+
 def _combine(runs, rankings, *, evidence=None):
     shared = evidence is not None
     representatives = _representatives(runs, shared=shared)
@@ -294,6 +337,7 @@ def _combine(runs, rankings, *, evidence=None):
         decision = _decide(representatives, loci)
         if score:
             decision = score(representatives, decision)
+            decision = _replicated_conflict(representatives, loci, decision, score)
         decision["run_comparisons"] = {k: _compare_run(decision, locus) for k, locus in loci.items()}
         decision["leave_one_out"] = {}
         for key in representatives:
@@ -301,6 +345,7 @@ def _combine(runs, rankings, *, evidence=None):
             check = _decide(remaining, loci)
             if score:
                 check = score(remaining, check)
+                check = _replicated_conflict(remaining, loci, check, score)
             decision["leave_one_out"][key] = dict(calls=check["calls"], status=check["status"])
         if score:
             hla_shared.review(decision, representatives, loci)
@@ -339,6 +384,7 @@ def joint_hla(
     coding,
     *,
     hla_cache=None,
+    evidence_cache=None,
     realign=False,
     shared=False,
     progress: Callable[[str], None] = silent,
@@ -367,6 +413,7 @@ def joint_hla(
             hla_fasta=coding if run["assay"] in RNA_ASSAYS else genomic,
             limit=15,
             hla_cache=hla_cache,
+            _library_cache=evidence_cache,
             _evidence=evidence.get(key) if evidence is not None else None,
         )
     progress("Scoring shared genotypes and library omissions" if shared else "Comparing HLA rankings")

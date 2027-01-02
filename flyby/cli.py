@@ -289,6 +289,14 @@ def _hla_commands(sub):
         metavar="N",
         help="Parallel fingerprint readers (default up to 8). Use 1 for serial scans.",
     )
+    scope.add_argument(
+        "--verified-subset",
+        action="store_true",
+        help="Skip isolated low-coverage runs only if all remaining pairs match.",
+    )
+    scope.add_argument(
+        "--evidence-cache", metavar="DIR", help="Reuse sensitive per-library evidence in a private directory."
+    )
     scope.add_argument("--as-of-day", type=int, metavar="DAY", help="Include only runs available by this day.")
     scope.add_argument("--track-somatic", action="store_true", help="Recount tumor SNVs after identity checks.")
     hla = patient.add_argument_group("Joint HLA")
@@ -300,6 +308,7 @@ def _hla_commands(sub):
         default=False,
         help="Use consensus by default when requested. Choose shared to rescore fragments (experimental).",
     )
+    hla.add_argument("--joint-calibration", metavar="FILE", help="Matched shared HLA calibration counts.")
     hla.add_argument("--genomic-hla-fasta", metavar="FASTA", help="Genomic HLA reference for DNA.")
     hla.add_argument("--coding-hla-fasta", metavar="FASTA", help="Coding HLA reference for RNA.")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -12,8 +13,10 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
 
+import numpy as np
 import yaml
 
+from . import library_cache
 from .common import open_text, validate_build
 from .console import silent
 from .fingerprint import BATCH, compare_panel, fingerprint, load_panel
@@ -114,6 +117,13 @@ def _compact(data):
                     "available_day",
                     "somatic_vcf",
                     "somatic_available_day",
+                    "purity_available_day",
+                    "cn_segments",
+                    "cn_available_day",
+                    "sv_vcf",
+                    "sv_available_day",
+                    "expression_tpm",
+                    "expression_available_day",
                     "reference_filename",
                 },
             )
@@ -177,6 +187,24 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
         available = run.get("available_day", day)
         if type(available) is not int or available < day:
             raise ValueError(f"Invalid available_day for {key}")
+        for field, date in (
+            ("cn_segments", "cn_available_day"),
+            ("sv_vcf", "sv_available_day"),
+            ("expression_tpm", "expression_available_day"),
+            ("purity", "purity_available_day"),
+        ):
+            if field not in run and date not in run:
+                continue
+            if field != "purity":
+                _text(run, field)
+            if sample["role"] != "tumor" or (field == "expression_tpm") != (run["assay"] in RNA_ASSAYS):
+                raise ValueError(f"Unexpected {field} for run {key}")
+            reported = run.get(date, available)
+            if field not in run or type(reported) is not int or reported < available:
+                raise ValueError(f"Invalid {date} for {key}")
+            if as_of_day is not None and reported > as_of_day:
+                run.pop(field)
+                run.pop(date, None)
         if "somatic_vcf" in run or "somatic_available_day" in run:
             _text(run, "somatic_vcf")
             if sample["role"] != "tumor" or run["assay"] in RNA_ASSAYS:
@@ -233,7 +261,7 @@ def _marker_updates(progress, index, total, markers):
     return update
 
 
-def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
+def _fingerprints(runs, root, reference_filename, sites, build, progress, pool, directory, panel_key):
     seen = set()
     evidence = {}
     summaries = []
@@ -249,7 +277,15 @@ def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
         if "reference_filename" in run:
             ref = root / run["reference_filename"]
         update = _marker_updates(progress, index, len(runs), len(sites)) if progress is not silent else None
-        counts = fingerprint(alignment, sites, build, ref, update, pool, run["assay"] == "scRNA")
+        path = library_cache.entry(directory, alignment, ref, run["assay"], build, "fingerprint", panel_key)
+        saved = library_cache.load(path)
+        if saved is None:
+            counts = fingerprint(alignment, sites, build, ref, update, pool, run["assay"] == "scRNA")
+            if path:
+                library_cache.save(path, counts.tolist())
+        else:
+            progress("  Reused fingerprint")
+            counts = np.asarray(saved, dtype=np.int64)
         evidence[key] = counts
         record = {
             f: run[f]
@@ -274,6 +310,16 @@ def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
     return summaries, evidence
 
 
+def _verified(runs, pairs):
+    """Exclude only isolated runs without a match. Never infer transitive matches."""
+    if any(p["status"] not in ("match", "insufficient") for p in pairs):
+        return {}
+    matched = {p[side] for p in pairs if p["status"] == "match" for side in ("left", "right")}
+    if any(p["status"] != "match" and {p["left"], p["right"]} <= matched for p in pairs):
+        return {}
+    return {k: v for k, v in runs.items() if k in matched}
+
+
 def profile_patient(
     manifest: str | Path,
     sites_vcf: str | Path,
@@ -284,6 +330,9 @@ def profile_patient(
     as_of_day: int | None = None,
     joint_hla: bool | Literal["consensus", "shared"] = False,
     track_somatic: bool = False,
+    joint_calibration: str | Path | None = None,
+    verified_subset: bool = False,
+    evidence_cache: str | Path | None = None,
     hla_cache: str | Path | None = None,
     realign: bool = False,
     genomic_hla_fasta: str | Path | None = None,
@@ -291,10 +340,16 @@ def profile_patient(
     progress: Callable[[str], None] = silent,
 ) -> dict:
     """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
+    if evidence_cache is not None:
+        evidence_cache = Path(evidence_cache).resolve()
+        if hla_cache is not None and evidence_cache == Path(hla_cache).resolve():
+            raise ValueError("Keep sensitive library evidence separate from the reference index")
     if type(workers) is not int or workers < 1:
         raise ValueError("Expected a positive number of workers")
     if not isinstance(joint_hla, bool) and joint_hla not in ("consensus", "shared"):
         raise ValueError("Expected consensus or shared joint HLA mode")
+    if joint_calibration is not None and joint_hla != "shared":
+        raise ValueError("Joint calibration requires --joint-hla shared")
     if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
         raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
     progress("Checking manifest and fingerprint panel")
@@ -315,7 +370,9 @@ def profile_patient(
     with (
         ProcessPoolExecutor(max_workers=readers, mp_context=get_context("spawn")) if readers > 1 else nullcontext()
     ) as pool:
-        summaries, evidence = _fingerprints(runs, root, reference_filename, sites, build, progress, pool)
+        summaries, evidence = _fingerprints(
+            runs, root, reference_filename, sites, build, progress, pool, evidence_cache, digest.hexdigest()
+        )
     imbalanced = {k: roles[r["specimen"]] == "tumor" or r["assay"] in RNA_ASSAYS for k, r in runs.items()}
     pairs = []
     progress(f"Checking identity and mixtures across {len(runs) * (len(runs) - 1) // 2} library pairs")
@@ -330,7 +387,7 @@ def profile_patient(
         )
         pair: dict = dict(left=left, right=right, shared_material=dependency, **stats)
         pair["mixtures"] = screen_pair(pair, runs, roles, evidence, sites, af)
-        if any(x["status"] in ("possible_mixture", "at_upper_limit") for x in pair["mixtures"]):
+        if any(x["status"] in ("possible_mixture", "at_upper_limit", "trace_mixture") for x in pair["mixtures"]):
             pair["flags"].append("dna_mixture_signal")
             pair["status"] = "review"
         pairs.append(pair)
@@ -345,32 +402,46 @@ def profile_patient(
         status_counts=dict(statuses),
         review_required=not pairs or statuses["match"] != len(pairs),
     )
-    if result["review_required"]:
+    scope = result
+    if verified_subset and result["review_required"]:
+        subset = _verified(runs, pairs)
+        if subset:
+            result["verified_subset"] = dict(included=list(subset), excluded=[k for k in runs if k not in subset])
+            runs = subset
+            scope = dict(result, runs=[r for r in summaries if r["id"] in runs], review_required=False)
+            progress(f"Using {len(runs)} verified libraries. Other libraries still require review.")
+    if scope["review_required"]:
         progress("Identity review required. Joint analyses are blocked.")
-    else:
+    elif not result["review_required"]:
         progress("Identity checks passed")
     if track_somatic:
         from .trajectories import track_markers
 
-        if not result["review_required"]:
+        if not scope["review_required"]:
             progress("Checking somatic markers across visits")
-        result["somatic"] = track_markers(result, runs, root, reference_filename)
+        result["somatic"] = track_markers(scope, runs, root, reference_filename, evidence_cache)
     if joint_hla:
         from .hla_joint import joint_hla as type_joint
 
         result["joint_hla"] = type_joint(
-            result,
+            scope,
             runs,
             root,
             reference_filename,
             genomic_hla_fasta,
             coding_hla_fasta,
             hla_cache=hla_cache,
+            evidence_cache=evidence_cache,
             realign=realign,
             shared=joint_hla == "shared",
             progress=progress,
         )
         joint = result["joint_hla"]
+        if joint_calibration is not None and joint["status"] == "provisional":
+            from .reliability import calibrate_joint
+
+            with open_text(joint_calibration) as src:
+                calibrate_joint(result, json.load(src))
         if joint["status"] == "no_normal_dna":
             progress("Skipping joint HLA. No normal DNA available.")
         elif joint["loci"]:

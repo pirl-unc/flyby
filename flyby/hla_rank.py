@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from functools import lru_cache, partial
 from pathlib import Path
 
+from . import library_cache
 from .common import open_text, validate_build
 from .console import silent
 from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences, iter_molecule_sequences
@@ -73,6 +74,7 @@ def rank_hla(
     calibration: str | Path | None = None,
     genes: Iterable[str] = GENES,
     progress: Callable[[str], None] = silent,
+    _library_cache: str | Path | None = None,
     _evidence: dict[str, FragmentEvidence] | None = None,
 ) -> dict:
     """Rank independent blind alternatives. Keep fallback and singleton evidence explicit."""
@@ -97,6 +99,33 @@ def rank_hla(
     stat = path.stat()
     digest = _digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     cache = Path(hla_cache).resolve() if hla_cache is not None else None
+    if calibration is not None:
+        _library_cache = None
+    if _library_cache and not cache:
+        cache = Path(_library_cache).resolve() / "indexes"
+    entry = library_cache.entry(
+        _library_cache,
+        bam,
+        reference_filename,
+        assay,
+        genome_build,
+        "hla",
+        digest,
+        platform,
+        limit,
+        genes,
+        rescue,
+        realign,
+        extend_ont,
+    )
+    if entry and cache and (saved := library_cache.load(entry)):
+        if _evidence is not None:
+            for gene in genes:
+                index = indexed_locus(cache, path, digest, gene)
+                _evidence[gene] = library_cache.unpack(saved["fragments"][gene], index, rna)
+        return saved["ranking"]
+    if entry and _evidence is None:
+        _evidence = {}
     panel = {} if cache else load_hla_panel(path)
     method = dict(model=MODEL, build=genome_build, sha256=digest, rescue=rescue)
     loci = {}
@@ -155,6 +184,9 @@ def rank_hla(
                     locus[field] = locus[field][:limit]
         loci[gene] = locus
     report = dict(schema="flyby-hla-ranking-v1", method=method, assay=assay, platform=platform, loci=loci)
+    if entry and _evidence is not None:
+        fragments = {g: library_cache.pack(_evidence[g]) for g in genes}
+        library_cache.save(entry, dict(ranking=report, fragments=fragments))
     if calibration is not None:
         with open_text(calibration) as src:
             table = json.load(src)

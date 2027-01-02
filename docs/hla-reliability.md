@@ -1,11 +1,60 @@
 # Adding RNA and long reads to HLA typing
 
 Use `flyby patient --joint-hla shared` with the [patient inputs](shared-hla.md).
-Version 0.2.32 introduces `flyby-shared-v2`. The default for bare
+Version 0.2.37 uses `flyby-shared-v3`. The default for bare
 `--joint-hla` remains consensus. Identity and mixture screening run first.
 An RNA or tumor library cannot establish a germline genotype on its own.
 
-## What to review
+## Current shared model
+
+The current model retains a ranked normal observation if RNA alone adds
+a new expression suffix or proposes a replacement pair without independent
+RNA ranking support. A supported singleton can remain partial. For fewer
+than 20 supporting ONT fragments, a conflicting call sharing an allele
+can leave a replicated short or HiFi pair visible as `discordant_normal`.
+This requires distinct declared extractions, two independent assay or
+platform groups and a fresh restricted DNA search. Disjoint calls retain
+the conflict veto. All such results require review.
+
+Ties in individual normal libraries and excess fragments unexplained by
+the leading pair now trigger review, even with unanimous calls.
+On replay of the previously examined 114 follow-up loci, RNA plus WES
+scored 110 exact versus 107 with WES alone (three gains, zero losses).
+RNA plus WGS scored 110 versus 107 (five gains, two losses). RNA plus
+both DNA assays scored 110 versus 108 (two gains, zero losses).
+Review covered 104/114 follow-up loci and 196/260 reserved DNA loci.
+All three high-weight errors in the latter group were flagged. The
+reserved DNA total remained 247/260. These are retrospective checks
+on data examined during development. New independent validation is needed.
+
+## Optional empirical calibration
+
+For each donor in an independent calibration cohort, pair the full shared
+patient report with a mapping of loci to independently resolved two-field
+allele lists. Omit ambiguous labels. One report per donor is required.
+
+```python
+import json
+from pathlib import Path
+from flyby import fit_joint_calibration
+
+table = fit_joint_calibration(cases)  # iterable of (patient_report, labels)
+Path("calibration.json").write_text(json.dumps(table))
+```
+
+Add `--joint-calibration calibration.json` to `patient --joint-hla shared`.
+Only supported or refined pairs with 20 or more matching labeled donors
+receive an empirical estimate and Wilson interval. Bins match locus,
+review status, model weight above or below 0.95, roles, assay, platform,
+capture label, build, reference and ranking method. Keep calibration
+donors and families separate from the cases being evaluated.
+On the 120 eligible pairs in a development-to-reserved replay, the
+smoothed estimate averaged 91.0% against 97.5% observed. Brier scores
+were 0.0281 for the estimate and 0.0248 for raw model weight (lower is
+better). Calibration remains experimental and disabled by default.
+Neither number is a validated individual probability.
+
+## Safeguards and benchmarks from 0.2.32
 
 Start with `joint_hla.review_loci`. Every new safeguard below sends the
 locus to review. Check `loci[gene].calls` for the reported set and the
@@ -37,7 +86,7 @@ Other new review reasons for reported pairs are
   the only normal DNA and losing normal evidence is expected.
 
 Model weight is conditional on the candidates tested. It is uncalibrated
-and `confidence` stays null. A missing flag cannot establish correctness.
+and `confidence` stays null by default. A missing flag cannot establish correctness.
 
 ## Repeated DNA benchmark
 

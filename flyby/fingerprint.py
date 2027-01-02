@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +14,8 @@ from .cn import AUTOSOMES
 from .common import alignment, open_text, parse_info_map, validate_build
 from .models import Variant
 from .reads import _germline_records, pileup_counts, reference_names
+
+BATCH = 32
 
 
 def _check_length(build: str, length: int, label: str) -> None:
@@ -66,12 +70,21 @@ def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Varia
     return [Variant(c, p, r, a) for c, p, r, a, _ in chosen], np.array([v[-1] for v in chosen])
 
 
+def _scan(path, sites, reference, on_window=None):
+    """One sequential stream per independent reader. Only numeric counts cross processes."""
+    counts = pileup_counts(path, sites, reference_filename=reference, biallelic_only=True, on_window=on_window).get(
+        "bulk", {}
+    )
+    return np.array([counts.get(v.mutation_id, (0, 0)) for v in sites], dtype=np.int64).reshape(-1, 2)
+
+
 def fingerprint(
     path: Path,
     sites: list[Variant],
     build: str,
     reference: Path | None = None,
     on_window: Callable[[int], None] | None = None,
+    pool: ProcessPoolExecutor | None = None,
 ) -> np.ndarray:
     """Return depth and alternate count per marker. Missing data have zero depth."""
     with alignment(path, reference) as handle:
@@ -81,17 +94,28 @@ def fingerprint(
             _check_length(build, length, path.name)
         if len({r["SM"] for r in handle.header.to_dict().get("RG", []) if r.get("SM")}) > 1:
             raise ValueError(f"Multiple samples in {path.name}. Split the alignment before comparison.")
-    counts = pileup_counts(path, sites, reference_filename=reference, biallelic_only=True, on_window=on_window).get(
-        "bulk", {}
-    )
-    return np.array([counts.get(v.mutation_id, (0, 0)) for v in sites], dtype=np.int64)
+    if pool is None:
+        return _scan(path, sites, reference, on_window)
+    # Panel sites are separated by >=250 kb, so no pileup window or mate
+    # overlap correction is split. Reassemble by offset, never finish order.
+    batches = {pool.submit(_scan, path, sites[i : i + BATCH], reference): i for i in range(0, len(sites), BATCH)}
+    result = np.empty((len(sites), 2), dtype=np.int64)
+    completed = 0
+    for task in as_completed(batches):
+        start = batches[task]
+        part = task.result()
+        result[start : start + len(part)] = part
+        completed += len(part)
+        if on_window is not None:
+            on_window(completed)
+    return result
 
 
 def _likelihoods(counts: np.ndarray, imbalance: bool) -> np.ndarray:
     """Relative likelihoods of 0/1/2 ALT copies. Allow dropout in tumor or RNA."""
     depth, alt = counts.T
     n = np.minimum(depth, 40)
-    k = n * (alt / depth)
+    k = n * (alt / np.maximum(depth, 1))
     f = np.array([0.01, 0.25, 0.5, 0.75, 0.99])
     prob = np.exp(np.outer(k, np.log(f)) + np.outer(n - k, np.log1p(-f)))
     weights = [0.1, 0.15, 0.5, 0.15, 0.1] if imbalance else [0.0, 0.05, 0.9, 0.05, 0.0]
@@ -140,9 +164,28 @@ def compare_fingerprints(
     right_imbalance: bool,
 ) -> dict:
     """Report screening evidence only. Never substitute agreement at HLA."""
+    return _compare(
+        _chromosomes(sites), af, left, right, _likelihoods(left, left_imbalance), _likelihoods(right, right_imbalance)
+    )
+
+
+def _chromosomes(sites):
+    codes = {}
+    return np.array([codes.setdefault(s.chrom, len(codes)) for s in sites])
+
+
+def compare_panel(sites, af, evidence, imbalanced):
+    """Compute each library's genotype likelihoods once, independent of its partners."""
+    chrom = _chromosomes(sites)
+    likelihoods = {k: _likelihoods(counts, imbalanced[k]) for k, counts in evidence.items()}
+    for a, b in combinations(evidence, 2):
+        yield a, b, _compare(chrom, af, evidence[a], evidence[b], likelihoods[a], likelihoods[b])
+
+
+def _compare(chrom, af, left, right, left_likelihoods, right_likelihoods):
     shared = (left[:, 0] >= 8) & (right[:, 0] >= 8)
     x, y = left[shared], right[shared]
-    chromosomes = len({s.chrom for s, ok in zip(sites, shared, strict=True) if ok})
+    chromosomes = len(np.unique(chrom[shared]))
     a = x[:, 1] / x[:, 0]
     b = y[:, 1] / y[:, 0]
     opposite = int((np.abs(a - b) >= 0.90).sum())
@@ -160,7 +203,7 @@ def compare_fingerprints(
     if any(min((v >= 0.8).sum(), (v <= 0.2).sum(), ((v > 0.2) & (v < 0.8)).sum()) < 3 for v in (a, b)):
         result["flags"].append("low_genotype_diversity")
         return result
-    scores = _scores(_likelihoods(x, left_imbalance), _likelihoods(y, right_imbalance), af[shared])
+    scores = _scores(left_likelihoods[shared], right_likelihoods[shared], af[shared])
     result["log10_ratios"] = {k: round(v, 4) for k, v in scores.items()}
     unrelated = scores["unrelated"]
     relative = min(scores["parent_child"], scores["siblings"])

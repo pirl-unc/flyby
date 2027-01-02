@@ -277,6 +277,13 @@ def _hla_commands(sub):
     scope.add_argument(
         "--max-sites", type=int, default=1000, metavar="N", help="Fingerprint marker limit (default 1000)."
     )
+    scope.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 1),
+        metavar="N",
+        help="Parallel fingerprint readers (default up to 8). Use 1 for serial scans.",
+    )
     scope.add_argument("--as-of-day", type=int, metavar="DAY", help="Include only runs available by this day.")
     scope.add_argument("--track-somatic", action="store_true", help="Recount tumor SNVs after identity checks.")
     hla = patient.add_argument_group("Joint HLA")

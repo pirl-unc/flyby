@@ -26,15 +26,23 @@ def _profile(n: np.ndarray, k: np.ndarray, freq: np.ndarray) -> np.ndarray:
         mass = 0.99 * np.exp(log_choose + k * np.log(null) + (n - k) * np.log1p(-null))
         weight = mass / (mass + 0.01 / (n + 1))
         null = np.clip((weight @ k) / max(1.0, weight @ n), 1e-6, 0.5)
-    error = np.append(_ERRORS, null)[None, :, None]
-    mixed = _FRACTIONS[:, None, None] * (1 - 2 * error)
-    # Integrate over 0, 1 and 2 discordant copies in a single unrelated
-    # contributor. Avoid allocating a sites x grid x genotype tensor.
-    prob = np.zeros((len(_FRACTIONS), error.size, len(n)))
-    for copies, prior in enumerate(((1 - freq) ** 2, 2 * freq * (1 - freq), freq**2)):
-        p = error + mixed * (copies / 2)
-        prob += prior * np.exp(log_choose + k * np.log(p) + (n - k) * np.log1p(-p))
-    return np.log(0.99 * prob + 0.01 / (n + 1)).sum(axis=2)
+    error = np.append(_ERRORS, null)
+    mixed = _FRACTIONS[:, None] * (1 - 2 * error)
+    # The zero-copy term is independent of the candidate mixture fraction.
+    # Keep each site's grid contiguous and bound temporary allocations.
+    profile = np.zeros_like(mixed)
+    models = [(np.log(p), np.log1p(-p)) for p in (error, error + 0.5 * mixed, error + mixed)]
+    for start in range(0, len(n), 256):
+        block = slice(start, start + 256)
+        f = freq[block, None, None]
+        alt = k[block, None, None]
+        depth = n[block, None, None]
+        base = log_choose[block, None, None]
+        prob = np.zeros((len(f), *profile.shape))
+        for prior, (lp, lq) in zip(((1 - f) ** 2, 2 * f * (1 - f), f**2), models, strict=True):
+            prob += prior * np.exp(base + alt * lp + (depth - alt) * lq)
+        profile += np.log(0.99 * prob + 0.01 / (depth + 1)).sum(axis=0)
+    return profile
 
 
 def estimate_mixture(sites: list[Variant], af: np.ndarray, normal: np.ndarray, target: np.ndarray) -> dict:

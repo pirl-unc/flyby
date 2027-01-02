@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Callable
-from itertools import combinations
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from multiprocessing import get_context
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -14,7 +16,7 @@ import yaml
 
 from .common import open_text, validate_build
 from .console import silent
-from .fingerprint import compare_fingerprints, fingerprint, load_panel
+from .fingerprint import BATCH, compare_panel, fingerprint, load_panel
 from .mixture import screen_pair
 from .version import __version__
 
@@ -164,39 +166,9 @@ def _marker_updates(progress, index, total, markers):
     return update
 
 
-def profile_patient(
-    manifest: str | Path,
-    sites_vcf: str | Path,
-    *,
-    max_sites: int = 1000,
-    reference_filename: str | Path | None = None,
-    as_of_day: int | None = None,
-    joint_hla: bool | Literal["consensus", "shared"] = False,
-    track_somatic: bool = False,
-    hla_cache: str | Path | None = None,
-    realign: bool = False,
-    genomic_hla_fasta: str | Path | None = None,
-    coding_hla_fasta: str | Path | None = None,
-    progress: Callable[[str], None] = silent,
-) -> dict:
-    """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
-    if not isinstance(joint_hla, bool) and joint_hla not in ("consensus", "shared"):
-        raise ValueError("Expected consensus or shared joint HLA mode")
-    if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
-        raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
-    progress("Checking manifest and fingerprint panel")
-    root = Path(manifest).parent
-    report = _manifest(Path(manifest), as_of_day)
-    runs = report.pop("runs")
-    build = next(iter(runs.values()))["build"]
-    sites, af = load_panel(sites_vcf, build, max_sites)
-    digest = hashlib.sha256()
-    for site, freq in zip(sites, af, strict=True):
-        digest.update(f"{site.mutation_id}\t{float(freq):.17g}\n".encode())
-    roles = {s["id"]: s["role"] for s in report["specimens"]}
+def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
     seen = set()
     evidence = {}
-    imbalanced = {}
     summaries = []
     for index, (key, run) in enumerate(runs.items(), 1):
         progress(f"Fingerprinting library {index}/{len(runs)}  {run['assay']}  {len(sites)} markers")
@@ -210,9 +182,8 @@ def profile_patient(
         if "reference_filename" in run:
             ref = root / run["reference_filename"]
         update = _marker_updates(progress, index, len(runs), len(sites)) if progress is not silent else None
-        counts = fingerprint(alignment, sites, build, ref, update)
+        counts = fingerprint(alignment, sites, build, ref, update, pool)
         evidence[key] = counts
-        imbalanced[key] = roles[run["specimen"]] == "tumor" or run["assay"] == "RNA"
         record = {
             f: run[f]
             for f in (
@@ -230,19 +201,57 @@ def profile_patient(
             if f in run
         }
         summaries.append(dict(**record, covered_sites=int((counts[:, 0] >= 8).sum())))
+    return summaries, evidence
+
+
+def profile_patient(
+    manifest: str | Path,
+    sites_vcf: str | Path,
+    *,
+    max_sites: int = 1000,
+    workers: int = 1,
+    reference_filename: str | Path | None = None,
+    as_of_day: int | None = None,
+    joint_hla: bool | Literal["consensus", "shared"] = False,
+    track_somatic: bool = False,
+    hla_cache: str | Path | None = None,
+    realign: bool = False,
+    genomic_hla_fasta: str | Path | None = None,
+    coding_hla_fasta: str | Path | None = None,
+    progress: Callable[[str], None] = silent,
+) -> dict:
+    """Screen each run pair for compatible genetic origin. Return JSON-ready summaries only."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Expected a positive number of workers")
+    if not isinstance(joint_hla, bool) and joint_hla not in ("consensus", "shared"):
+        raise ValueError("Expected consensus or shared joint HLA mode")
+    if not joint_hla and (genomic_hla_fasta or coding_hla_fasta or hla_cache or realign):
+        raise ValueError("Use joint HLA typing with HLA references, caching or realignment")
+    progress("Checking manifest and fingerprint panel")
+    root = Path(manifest).parent
+    report = _manifest(Path(manifest), as_of_day)
+    runs = report.pop("runs")
+    build = next(iter(runs.values()))["build"]
+    sites, af = load_panel(sites_vcf, build, max_sites)
+    digest = hashlib.sha256()
+    for site, freq in zip(sites, af, strict=True):
+        digest.update(f"{site.mutation_id}\t{float(freq):.17g}\n".encode())
+    roles = {s["id"]: s["role"] for s in report["specimens"]}
+    # A single pool serves all libraries. The calling process owns progress,
+    # comparisons and report ordering. Small panels stay in-process.
+    readers = min(workers, len(sites) // BATCH)
+    if readers > 1:
+        progress(f"Using {readers} readers for {len(sites)} markers per library")
+    with (
+        ProcessPoolExecutor(max_workers=readers, mp_context=get_context("spawn")) if readers > 1 else nullcontext()
+    ) as pool:
+        summaries, evidence = _fingerprints(runs, root, reference_filename, sites, build, progress, pool)
+    imbalanced = {k: roles[r["specimen"]] == "tumor" or r["assay"] == "RNA" for k, r in runs.items()}
     pairs = []
     progress(f"Checking identity and mixtures across {len(runs) * (len(runs) - 1) // 2} library pairs")
-    for left, right in combinations(runs, 2):
+    for left, right, stats in compare_panel(sites, af, evidence, imbalanced):
         dependency = next(
             (f for f in ("library", "extraction", "aliquot", "specimen") if runs[left][f] == runs[right][f]), None
-        )
-        stats = compare_fingerprints(
-            sites,
-            af,
-            evidence[left],
-            evidence[right],
-            left_imbalance=imbalanced[left],
-            right_imbalance=imbalanced[right],
         )
         pair: dict = dict(left=left, right=right, shared_material=dependency, **stats)
         pair["mixtures"] = screen_pair(pair, runs, roles, evidence, sites, af)

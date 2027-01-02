@@ -29,6 +29,14 @@ if report["review_required"]:
             print(pair["left"], pair["right"], pair["status"], pair["flags"])
 ```
 
+The CLI uses up to eight parallel readers for large marker panels. Each
+reader opens its own indexed alignment. Use `--workers 1` for serial I/O
+or reduce the count on shared storage. The Python API defaults to one
+reader. For parallel scans call `profile_patient(..., workers=4)` from a
+script guarded by `if __name__ == "__main__":`. No fingerprint files are
+written. Additional visits reuse each library’s genotype likelihoods
+within a run of the command.
+
 A zero exit code means a report was produced. Read `review_required` before
 using it. It is true with fewer than two runs or when any comparison lacks
 a match. One pair can conflict even if both runs agree with a third.
@@ -77,7 +85,7 @@ up to the requested limit deterministically. The report gives a digest of
 the selected markers and frequencies. These are **marker frequencies for
 identity screening**. They supply neither HLA prevalence nor patient ancestry.
 
-One pileup pass per run counts reference and alternate bases at mapping
+Each marker is measured once per run. Flyby counts reference and alternate bases at mapping
 and base quality 20 or higher. Other bases are ignored. Pair comparisons
 use sites with at least eight observations on each side. The report gives
 the shared site count, chromosome count, count of opposite sites (absolute

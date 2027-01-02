@@ -187,3 +187,24 @@ def test_marker_validation_and_zero_power(tmp_path):
     later.write_text("##contig=<ID=1,length=249250621>\n" + later.read_text())
     with pytest.raises(ValueError, match="build"):
         _markers(runs, tmp_path)
+
+
+def test_blocked_mixture_grid_matches_direct_genotype_sum_across_blocks():
+    from math import lgamma
+
+    from flyby.mixture import _ERRORS, _FRACTIONS, _profile
+
+    rng = np.random.default_rng(34)
+    depth = rng.integers(20, 250, 519)
+    af = rng.uniform(0.2, 0.8, len(depth))
+    n = np.minimum(depth, 100)
+    k = rng.binomial(depth, 0.03) * (n / depth)
+    values = _profile(n, k, af)
+    choose = np.array([lgamma(d + 1) - lgamma(a + 1) - lgamma(d - a + 1) for d, a in zip(n, k, strict=True)])
+    for i, fraction in enumerate(_FRACTIONS):
+        for j, error in enumerate(_ERRORS):
+            prob = 0
+            for copies, prior in enumerate(((1 - af) ** 2, 2 * af * (1 - af), af**2)):
+                f = error + fraction * (1 - 2 * error) * copies / 2
+                prob += prior * np.exp(choose) * f**k * (1 - f) ** (n - k)
+            assert values[i, j] == pytest.approx(np.log(0.99 * prob + 0.01 / (n + 1)).sum(), rel=1e-11)

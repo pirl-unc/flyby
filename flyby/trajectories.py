@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .common import MAX_NORMAL_VAF
 from .fingerprint import check_panel_build
+from .libraries import RNA_ASSAYS
 from .models import Variant
 from .quality import normal_signal
 from .reads import _germline_records, pileup_counts
@@ -87,10 +88,10 @@ def track_markers(report, runs, root: Path, reference) -> dict:
     normals, tumors = [], []
     for key, run in runs.items():
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
-        counts[key] = pileup_counts(root / run["path"], sites, reference_filename=ref, biallelic_only=True).get(
-            "bulk", {}
-        )
-        if run["assay"] != "RNA":
+        counts[key] = pileup_counts(
+            root / run["path"], sites, reference_filename=ref, biallelic_only=True, pseudobulk=run["assay"] == "scRNA"
+        ).get("bulk", {})
+        if run["assay"] not in RNA_ASSAYS:
             (normals if roles[run["specimen"]] == "normal" else tumors).append(key)
 
     rows = []

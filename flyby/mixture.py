@@ -6,6 +6,7 @@ from math import lgamma
 
 import numpy as np
 
+from .libraries import RNA_ASSAYS
 from .models import Variant
 
 # Profile a nuisance background error in both the null and mixture models.
@@ -96,7 +97,7 @@ def screen_pair(pair, runs, roles, evidence, sites, af):
     left, right = pair["left"], pair["right"]
     if pair["shared_material"] in ("library", "extraction", "aliquot"):
         return []
-    if "RNA" in (runs[left]["assay"], runs[right]["assay"]):
+    if any(runs[key]["assay"] in RNA_ASSAYS for key in (left, right)):
         return []
     if pair["status"] not in ("match", "review") or "relative_model_favored" in pair["flags"]:
         return []

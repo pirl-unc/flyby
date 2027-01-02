@@ -10,7 +10,7 @@ single-specimen commands run independently.
 
 ## Run a comparison
 
-Install the BAM extra and adapt the [example manifest](../examples/patient.yaml).
+Install the BAM extra and adapt the [short example](../examples/case.yaml).
 Use pseudonymous identifiers. Reports retain those identifiers, tissue and
 visit metadata. Keep reports and alignments under appropriate access controls.
 
@@ -43,7 +43,62 @@ a match. One pair can conflict even if both runs agree with a third.
 Comparisons are correlated. A second sequencing run of the same library is
 especially weak evidence for independent verification.
 
-## Patient YAML
+## One entry per specimen
+
+Use this form for a single visit or a series of biopsies. Each sample has
+a unique ID, role, collection day (default 0) and list of runs. Give every
+run a unique ID across the entire case. Paths are relative to the YAML.
+
+```yaml
+patient_id: P01
+build: GRCh38
+samples:
+  - id: blood
+    role: normal
+    runs:
+      - {id: n, assay: WGS, platform: ILMN, path: blood.bam}
+  - id: biopsy
+    role: tumor
+    day: 12
+    runs:
+      - {id: t, assay: WES, platform: ILMN, path: tumor.bam}
+      - {id: r, assay: RNA, platform: ONT, path: transcripts.bam}
+```
+
+Add another specimen for a new lesion or collection day. Use `source` and
+`lesion` to link the same tissue or lesion over time. Put `available_day`
+on runs reported later. `--as-of-day` excludes future results. Supply a
+common `reference_filename` next to `build` for CRAM or override it on
+individual runs. Use the [detailed form](../examples/patient.yaml) for
+explicit visits, aliquots, technical repeats and normal candidates.
+
+| Assay | Identity and somatic counts | HLA evidence |
+|---|---|---|
+| WES, WGS | DNA reads | Genomic panel. Normal DNA anchors inherited calls. |
+| RNA | Transcript reads | Coding panel, allowing expression imbalance. |
+| scRNA | One vote per corrected cell barcode and UMI at each site | One primary alignment per cell and UMI per locus. |
+
+Use `ILMN` or `Illumina`, `ONT` or `Nanopore`, and `PacBio-HiFi` or
+`CCS`. Plain `PacBio`, `PacBio-Kinnex` and unrecognized manifest platforms
+use the generic error model. Platform names describe the input. Validation
+coverage varies across assays and platforms.
+
+Both RNA assays are excluded from DNA mixture estimates and DNA-only
+tumor comparisons. For scRNA, provide corrected `CB` and `UB` tags.
+Untagged reads are skipped. A molecule needs a strict majority of observations
+for a marker vote. At HLA loci Flyby selects the longest aligned read,
+breaking ties by mapping quality, read name and sequence. Inspect
+`molecule_counts` for input, tagged and retained totals. These exploratory
+pseudobulk counts combine cells within a run. Use `flyby cells` for clusters.
+
+For shared HLA, Flyby retains at most one run per specimen and assay
+unless distinct technologies have distinct declared `extraction` IDs.
+Reuse an extraction ID for dependent measurements. Technical repeats
+remain visible in the independent results. RNA and scRNA share a single
+weight budget across visits. Additional expression libraries cannot
+replace the required normal DNA.
+
+## Detailed patient YAML
 
 - Set `schema` to `flyby-patient-v1` and supply one `patient_id`. Use unique,
   nonempty string IDs in each collection. Quote numeric IDs in YAML.
@@ -52,7 +107,7 @@ especially weak evidence for independent verification.
   a `source` and `lesion`. Multiple lesions can have the same visit. Use a
   new specimen ID for a later biopsy of a known lesion.
 - Give each run an `id`, `specimen`, `aliquot`, `extraction`, `library`,
-  `assay` (WGS, WES or RNA), `platform`, `build` (GRCh37 or GRCh38) and
+  `assay` (WGS, WES, RNA or scRNA), `platform`, `build` (GRCh37 or GRCh38) and
   `path`. Supply `capture` for a known kit. Reuse material IDs for technical
   replicates. An aliquot belongs to one specimen, an extraction to one
   aliquot and a library to one extraction, assay and capture design.

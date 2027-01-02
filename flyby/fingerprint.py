@@ -70,11 +70,11 @@ def load_panel(path: str | Path, build: str, max_sites: int) -> tuple[list[Varia
     return [Variant(c, p, r, a) for c, p, r, a, _ in chosen], np.array([v[-1] for v in chosen])
 
 
-def _scan(path, sites, reference, on_window=None):
+def _scan(path, sites, reference, pseudobulk, on_window=None):
     """One sequential stream per independent reader. Only numeric counts cross processes."""
-    counts = pileup_counts(path, sites, reference_filename=reference, biallelic_only=True, on_window=on_window).get(
-        "bulk", {}
-    )
+    counts = pileup_counts(
+        path, sites, reference_filename=reference, biallelic_only=True, pseudobulk=pseudobulk, on_window=on_window
+    ).get("bulk", {})
     return np.array([counts.get(v.mutation_id, (0, 0)) for v in sites], dtype=np.int64).reshape(-1, 2)
 
 
@@ -85,6 +85,7 @@ def fingerprint(
     reference: Path | None = None,
     on_window: Callable[[int], None] | None = None,
     pool: ProcessPoolExecutor | None = None,
+    pseudobulk: bool = False,
 ) -> np.ndarray:
     """Return depth and alternate count per marker. Missing data have zero depth."""
     with alignment(path, reference) as handle:
@@ -95,10 +96,12 @@ def fingerprint(
         if len({r["SM"] for r in handle.header.to_dict().get("RG", []) if r.get("SM")}) > 1:
             raise ValueError(f"Multiple samples in {path.name}. Split the alignment before comparison.")
     if pool is None:
-        return _scan(path, sites, reference, on_window)
+        return _scan(path, sites, reference, pseudobulk, on_window)
     # Panel sites are separated by >=250 kb, so no pileup window or mate
     # overlap correction is split. Reassemble by offset, never finish order.
-    batches = {pool.submit(_scan, path, sites[i : i + BATCH], reference): i for i in range(0, len(sites), BATCH)}
+    batches = {
+        pool.submit(_scan, path, sites[i : i + BATCH], reference, pseudobulk): i for i in range(0, len(sites), BATCH)
+    }
     result = np.empty((len(sites), 2), dtype=np.int64)
     completed = 0
     for task in as_completed(batches):

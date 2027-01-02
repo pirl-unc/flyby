@@ -18,7 +18,7 @@ Run `flyby` for a command index. For Bash completion, install `flyby[completion]
 | `flyby rank-hla` | [Blind class I alternatives](hla-ranking.md) from one alignment | Ranked HLA JSON |
 | `flyby cells` | Cell counts, optional reference and barcode evidence | Directory with cell tables and report |
 | `flyby qc` | Reads or other specimen evidence | QC JSON |
-| `flyby patient` | [Patient manifest](patient.md) and common marker VCF | Pairwise identity QC JSON and optional [joint HLA evidence](joint-hla.md) |
+| `flyby patient` | [Patient manifest](patient.md) and common marker VCF | Pairwise identity and mixture checks, optional [joint HLA](shared-hla.md) and somatic tracking |
 
 Commands print a summary or the requested document when no file is given. Use `--quiet` to suppress stdout for single-specimen commands. `flyby COMMAND --help` lists flags and numerical defaults. Use `--no-scan-depth` to skip automatic BAM depth extraction and `--no-fit-mutations` to skip cluster fitting in a full run. The qc, rna and hla commands skip untargeted coverage scans unless explicitly requested with `--scan-depth` or needed for germline evidence. The original `--output-dir`, `--output-tsv` and `--output-json` aliases work for their corresponding output types.
 
@@ -50,7 +50,10 @@ long reads. It uses the sequence of primary reads on locus-specific HLA
 contigs as well as reads in the genome interval. The contig name is never
 a genotype call. When several assays are supplied, Flyby still searches
 normal DNA, tumor DNA, RNA and then cells in order for unresolved loci.
-It does not vote across assays.
+This describes `flyby run`. Use [`flyby patient --joint-hla shared`](shared-hla.md)
+to test a common inherited genotype across identity-verified libraries.
+For [single-library ranking](hla-ranking.md), `rank-hla` accepts WES, WGS,
+RNA and scRNA with corrected cell and molecule tags.
 
 For the Python sequence interface, pass one locus and use
 `infer_hla_candidates(reads, references, genomic=True)` for genomic

@@ -10,12 +10,13 @@ from pathlib import Path
 
 from .common import open_text, validate_build
 from .console import silent
-from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences
+from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences, iter_molecule_sequences
 from .hla_index import indexed_locus
 from .hla_pairs import FragmentEvidence
 from .hla_ranking import Ranking, ont_extension
 from .hla_realign import MAX_PAIRS, recheck
 from .hla_typing import infer_hla_candidates, load_hla_panel
+from .libraries import RNA_ASSAYS, assay_name, technology
 
 GENES = ("HLA-A", "HLA-B", "HLA-C")
 MODEL = "flyby-sets-v1"
@@ -76,21 +77,23 @@ def rank_hla(
 ) -> dict:
     """Rank independent blind alternatives. Keep fallback and singleton evidence explicit."""
     validate_build(genome_build)
-    if assay not in ("wes", "wgs", "rna") or platform not in ("short", "hifi", "ont", "other"):
-        raise ValueError("Expected wes, wgs or rna and short, hifi, ont or other")
+    assay = assay_name(assay)
+    rna = assay in RNA_ASSAYS
+    assay = assay.lower()
+    platform = technology(platform, strict=True)
     if rescue and (assay, platform) != ("wes", "short"):
         raise ValueError("The experimental support rule applies to short-read exomes only")
     genes = tuple(genes)
     if not genes or len(set(genes)) != len(genes) or not set(genes) <= set(GENES):
         raise ValueError("Choose distinct HLA-A, HLA-B or HLA-C loci")
-    if realign and (platform != "short" or assay == "rna" or "HLA-B" not in genes or rescue or calibration):
+    if realign and (platform != "short" or rna or "HLA-B" not in genes or rescue or calibration):
         raise ValueError("Realignment requires short-read WES or WGS HLA-B without rescue or calibration")
     if extend_ont and (assay, platform) != ("wgs", "ont"):
         raise ValueError("The ONT extension requires ONT WGS")
     if not 1 <= limit <= 25:
         raise ValueError("Expected 1 to 25 ranked genotype sets")
     progress("Preparing HLA reference")
-    path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=assay != "rna")).resolve()
+    path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=not rna)).resolve()
     stat = path.stat()
     digest = _digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     cache = Path(hla_cache).resolve() if hla_cache is not None else None
@@ -110,25 +113,33 @@ def rank_hla(
         if not choices:
             raise ValueError(f"Missing {gene} reference sequences")
         region = hla_region(gene, genome_build)
-        sequences = partial(
-            iter_bam_region_sequences,
-            bam,
-            region,
-            gene=gene,
-            reference_filename=reference_filename,
-            link_mates=assay == "wes",
-        )
+        stats = {}
+        if assay == "scrna":
+            sequences = partial(
+                iter_molecule_sequences, bam, region, gene=gene, reference_filename=reference_filename, stats=stats
+            )
+        else:
+            sequences = partial(
+                iter_bam_region_sequences,
+                bam,
+                region,
+                gene=gene,
+                reference_filename=reference_filename,
+                link_mates=assay == "wes",
+            )
         calls = infer_hla_candidates(
             sequences(),
             index or choices,
-            genomic=assay != "rna",
-            rna=assay == "rna",
+            genomic=not rna,
+            rna=rna,
             wes=assay == "wes",
             ranking=ranking,
             rescue=rescue,
             _evidence=_evidence,
         )
         locus = ranking.finish(calls)
+        if stats:
+            locus["molecule_counts"] = stats
         if check:
             progress("Checking HLA-B realignment criteria")
             # The second iterator is lazy. Only close calls reopen this region.

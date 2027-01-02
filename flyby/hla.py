@@ -22,6 +22,7 @@ import numpy as np
 
 from .cn import lookup_segment, resolve_array_backend
 from .common import MAX_NORMAL_VAF, alignment, read_count, validate_build
+from .libraries import molecule_key
 from .loci import GeneIntervals, gene_loci
 from .models import AnnotatedSv, CopyNumberResult, HlaAlleleCall, HlaImmuneResult, ImmuneGeneDisruption
 from .variants import TRUNCATING, Variant, read_variants, variants_by_gene
@@ -307,6 +308,36 @@ class _Mates:
             return seq
         self.pending[key] = seq
         return None
+
+
+def iter_molecule_sequences(bam_path, region, *, reference_filename=None, gene=None, stats=None):
+    """Use one primary alignment per corrected cell/UMI at a locus.
+
+    Prefer the longest aligned sequence, then mapping quality. Resolve
+    ties by read name and sequence regardless of BAM order or allele.
+    """
+    best = {}
+    alignments = tagged = 0
+    with alignment(bam_path, reference_filename) as bam:
+        for reg in alignment_regions(bam.references, region, gene=gene):
+            records = bam.fetch(contig=reg) if reg.startswith("HLA-") else bam.fetch(region=reg)
+            for read in records:
+                if read.flag & 0xF04 or not read.query_sequence:
+                    continue
+                alignments += 1
+                key = molecule_key(read)
+                if key is None:
+                    continue
+                tagged += 1
+                candidate = (
+                    read.query_alignment_length, read.mapping_quality, read.query_name or "", read.query_sequence
+                )
+                if key not in best or candidate > best[key]:
+                    best[key] = candidate
+    if stats is not None:
+        stats.update(alignments=alignments, tagged=tagged, molecules=len(best))
+    for record in best.values():
+        yield record[-1]
 
 
 def iter_bam_region_sequences(

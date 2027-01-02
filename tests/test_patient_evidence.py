@@ -114,7 +114,7 @@ def test_track_measurements_preserves_depth_visit_and_assay(tmp_path, monkeypatc
     monkeypatch.setattr("flyby.patient.fingerprint", lambda *args: normal)
     calls = []
 
-    def pileup(bam, sites, reference_filename, biallelic_only):
+    def pileup(bam, sites, reference_filename, biallelic_only, pseudobulk):
         assert biallelic_only
         calls.append(bam.stem)
         data = {

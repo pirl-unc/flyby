@@ -17,6 +17,7 @@ import numpy as np
 from .cn import AUTOSOMES, NUCLEAR_CHROMS, canonical_chrom
 from .common import alignment, open_text
 from .hla import encode_kmers_2bit
+from .libraries import molecule_key
 from .models import DepthBin
 from .variants import Variant
 
@@ -345,13 +346,13 @@ _PILEUP_OPTIONS: dict[str, Any] = {
 
 
 def _add_molecule_votes(
-    support: dict[str, Counter[str]], molecules: dict[tuple[str, str], Counter[str]]
+    support: dict[str, Counter[str]], molecules: dict[tuple[str, str], Counter[str]], *, pseudobulk: bool = False
 ) -> None:
     """Count one strict majority per cell and UMI at this site. Ties provide no coverage."""
     for (cell, _), votes in molecules.items():
         allele = max(votes, key=votes.__getitem__)
         if 2 * votes[allele] > votes.total():
-            support[cell][allele] += 1
+            support["bulk" if pseudobulk else cell][allele] += 1
 
 
 def _pileup_windows(variants: Sequence[Variant], *, cram: bool = False):
@@ -381,10 +382,13 @@ def pileup_counts(
     reference_filename: str | Path | None = None,
     deduplicate_umis: bool = True,
     biallelic_only: bool = False,
+    pseudobulk: bool = False,
     on_window: Callable[[int], None] | None = None,
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """Count complete alleles in sorted windows, sharing seeks across nearby sites."""
     counts: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
+    if pseudobulk and (by_cell or bias is not None or not deduplicate_umis):
+        raise ValueError("Pseudobulk counts require tagged molecules without per-cell output or read bias")
     if by_cell and bias is not None:
         raise ValueError("Read bias is available only for bulk observations")
     if not variants:
@@ -419,6 +423,11 @@ def pileup_counts(
                         if observed is None:
                             continue
                         allele = "alt" if observed == v.alt else "ref" if observed == v.ref else "other"
+                        if pseudobulk:
+                            key = molecule_key(r)
+                            if key is not None:
+                                molecules[key][allele] += 1
+                            continue
                         if biallelic_only and allele == "other":
                             continue
                         if by_cell and deduplicate_umis and r.has_tag("UB"):
@@ -431,7 +440,11 @@ def pileup_counts(
                                 min(q - r.query_alignment_start, r.query_alignment_end - 1 - q) < 5
                             )
                     if molecules:
-                        _add_molecule_votes(sites, molecules)
+                        _add_molecule_votes(sites, molecules, pseudobulk=pseudobulk)
+                        if pseudobulk and biallelic_only and "bulk" in sites:
+                            sites["bulk"].pop("other", None)
+                            if not sites["bulk"]:
+                                continue
                     if bias is not None and evidence:
                         flags = []
                         n_alt = sites["bulk"]["alt"]

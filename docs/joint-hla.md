@@ -28,8 +28,9 @@ Store the report like genotype data. It contains HLA names, per-run
 alternatives, and specimen and visit identifiers.
 
 Bare `--joint-hla` and `joint_hla=True` use the consensus procedure below.
-[Shared fragment scoring](shared-hla.md) uses the same identity checks,
-representative selection and normal conflict veto. Select it with
+[Shared fragment scoring](shared-hla.md) uses the same identity checks and
+normal conflict veto. It also accepts [independent technologies and
+single-cell RNA](patient.md#one-entry-per-specimen). Select it with
 `--joint-hla shared` or `joint_hla="shared"` to compare both methods.
 
 ## Safeguards and interpretation

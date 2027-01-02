@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .console import Progress, silent, summary
+from .libraries import ASSAYS, assay_name, technology
 from .settings import BUILDS, Settings
 from .version import __version__
 
@@ -308,8 +309,20 @@ def _hla_commands(sub):
     )
     reads = rank.add_argument_group("Required inputs")
     reads.add_argument("--bam", required=True, metavar="FILE", help="One indexed BAM or CRAM.")
-    reads.add_argument("--assay", required=True, choices=("wes", "wgs", "rna"), help="Library assay.")
-    reads.add_argument("--platform", required=True, choices=("short", "hifi", "ont", "other"), help="Read technology.")
+    reads.add_argument(
+        "--assay",
+        required=True,
+        type=lambda s: assay_name(s).lower(),
+        choices=ASSAYS,
+        help="scRNA requires corrected CB and UB tags.",
+    )
+    reads.add_argument(
+        "--platform",
+        required=True,
+        type=lambda s: technology(s, strict=True),
+        choices=("short", "hifi", "ont", "other"),
+        help="Accepts ILMN, Illumina, ONT and PacBio labels. Specify HiFi for consensus reads.",
+    )
     ranking = rank.add_argument_group("Ranking")
     ranking.add_argument(
         "--genome-build", choices=BUILDS, default="GRCh38", help="Reference assembly (default GRCh38)."

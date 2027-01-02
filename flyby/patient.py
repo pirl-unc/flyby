@@ -17,6 +17,7 @@ import yaml
 from .common import open_text, validate_build
 from .console import silent
 from .fingerprint import BATCH, compare_panel, fingerprint, load_panel
+from .libraries import RNA_ASSAYS, assay_name, technology
 from .mixture import screen_pair
 from .version import __version__
 
@@ -66,7 +67,7 @@ def _normal_links(data, specimens, runs, included):
             if not isinstance(keys, list) or not all(isinstance(x, str) for x in keys) or len(set(keys)) != len(keys):
                 raise ValueError(f"Expected unique ids in {field}")
             if field == "paired_depth_runs":
-                if any(x not in runs or runs[x]["specimen"] != tumor or runs[x]["assay"] == "RNA" for x in keys):
+                if any(x not in runs or runs[x]["specimen"] != tumor or runs[x]["assay"] in RNA_ASSAYS for x in keys):
                     raise ValueError(f"Invalid tumor DNA run for {tumor}")
                 link[field] = [x for x in keys if x in included]
             else:
@@ -78,10 +79,62 @@ def _normal_links(data, specimens, runs, included):
     return selected
 
 
+def _compact(data):
+    """Expand the short sample list once, then use the same validation and cutoff as v1."""
+
+    def check(row, allowed):
+        extra = set(row).difference(allowed)
+        if extra:
+            raise ValueError(f"Unexpected patient field {next(iter(extra))!r}")
+
+    check(data, {"samples", "patient_id", "build", "reference_filename"})
+    build = _text(data, "build")
+    if "reference_filename" in data:
+        _text(data, "reference_filename")
+    visits, specimens, runs = {}, [], []
+    for key, sample in _index(data, "samples").items():
+        check(sample, {"id", "role", "day", "source", "lesion", "runs"})
+        day = sample.get("day", 0)
+        if type(day) is not int:
+            raise ValueError("Expected an integer day")
+        visit = f"day_{day}"
+        visits[visit] = dict(id=visit, day=day)
+        specimens.append(dict(visit=visit, **{k: v for k, v in sample.items() if k not in ("runs", "day")}))
+        for run in _index(sample, "runs").values():
+            check(
+                run,
+                {
+                    "id",
+                    "assay",
+                    "platform",
+                    "path",
+                    "extraction",
+                    "capture",
+                    "available_day",
+                    "somatic_vcf",
+                    "somatic_available_day",
+                    "reference_filename",
+                },
+            )
+            row = dict(run, specimen=key, build=build)
+            if "reference_filename" in data:
+                row.setdefault("reference_filename", data["reference_filename"])
+            runs.append(row)
+    return dict(
+        patient_id=data.get("patient_id"),
+        visits=sorted(visits.values(), key=lambda v: v["day"]),
+        specimens=specimens,
+        runs=runs,
+    )
+
+
 def _manifest(path: Path, as_of_day: int | None) -> dict:
     with open_text(path) as stream:
         data = yaml.safe_load(stream)
-    if not isinstance(data, dict) or data.get("schema") != "flyby-patient-v1":
+    compact = isinstance(data, dict) and "samples" in data
+    if compact:
+        data = _compact(data)
+    elif not isinstance(data, dict) or data.get("schema") != "flyby-patient-v1":
         raise ValueError("Expected schema flyby-patient-v1")
     patient = _text(data, "patient_id")
     visits, specimens, runs = (_index(data, group) for group in ("visits", "specimens", "runs"))
@@ -99,13 +152,18 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
     included = {}
     parents = {}
     for key, run in runs.items():
-        for field in ("specimen", "aliquot", "extraction", "library", "assay", "platform", "build", "path"):
+        for field in ("specimen", "assay", "platform", "build", "path"):
             _text(run, field)
+        run["assay"] = assay_name(run["assay"])
+        technology(run["platform"])
+        for field in ("aliquot", "extraction", "library"):
+            if not compact or field in run:
+                _text(run, field)
         for field in ("reference_filename", "capture"):
             if field in run:
                 _text(run, field)
         sample = specimens.get(run["specimen"])
-        if sample is None or run["assay"] not in ("WGS", "WES", "RNA"):
+        if sample is None:
             raise ValueError(f"Invalid specimen or assay for {key}")
         validate_build(run["build"])
         day = visits[sample["visit"]]["day"]
@@ -114,7 +172,7 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
             raise ValueError(f"Invalid available_day for {key}")
         if "somatic_vcf" in run or "somatic_available_day" in run:
             _text(run, "somatic_vcf")
-            if sample["role"] != "tumor" or run["assay"] == "RNA":
+            if sample["role"] != "tumor" or run["assay"] in RNA_ASSAYS:
                 raise ValueError(f"Somatic markers require a tumor DNA run: {key}")
             reported = run.get("somatic_available_day", available)
             if type(reported) is not int or reported < available:
@@ -124,9 +182,11 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
                 run.pop("somatic_available_day", None)
         for field, parent in (
             ("aliquot", ("specimen",)),
-            ("extraction", ("aliquot",)),
+            ("extraction", ("specimen", "aliquot")),
             ("library", ("extraction", "assay", "capture")),
         ):
+            if field not in run:
+                continue
             expected = tuple(run.get(p) for p in parent)
             if parents.setdefault((field, run[field]), expected) != expected:
                 raise ValueError(f"Inconsistent {field} {run[field]}")
@@ -182,7 +242,7 @@ def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
         if "reference_filename" in run:
             ref = root / run["reference_filename"]
         update = _marker_updates(progress, index, len(runs), len(sites)) if progress is not silent else None
-        counts = fingerprint(alignment, sites, build, ref, update, pool)
+        counts = fingerprint(alignment, sites, build, ref, update, pool, run["assay"] == "scRNA")
         evidence[key] = counts
         record = {
             f: run[f]
@@ -200,6 +260,8 @@ def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
             )
             if f in run
         }
+        if run["assay"] == "scRNA":
+            record["count_unit"] = "cell_umi"
         summaries.append(dict(**record, covered_sites=int((counts[:, 0] >= 8).sum())))
     return summaries, evidence
 
@@ -246,12 +308,17 @@ def profile_patient(
         ProcessPoolExecutor(max_workers=readers, mp_context=get_context("spawn")) if readers > 1 else nullcontext()
     ) as pool:
         summaries, evidence = _fingerprints(runs, root, reference_filename, sites, build, progress, pool)
-    imbalanced = {k: roles[r["specimen"]] == "tumor" or r["assay"] == "RNA" for k, r in runs.items()}
+    imbalanced = {k: roles[r["specimen"]] == "tumor" or r["assay"] in RNA_ASSAYS for k, r in runs.items()}
     pairs = []
     progress(f"Checking identity and mixtures across {len(runs) * (len(runs) - 1) // 2} library pairs")
     for left, right, stats in compare_panel(sites, af, evidence, imbalanced):
         dependency = next(
-            (f for f in ("library", "extraction", "aliquot", "specimen") if runs[left][f] == runs[right][f]), None
+            (
+                f
+                for f in ("library", "extraction", "aliquot", "specimen")
+                if f in runs[left] and runs[left][f] == runs[right].get(f)
+            ),
+            None,
         )
         pair: dict = dict(left=left, right=right, shared_material=dependency, **stats)
         pair["mixtures"] = screen_pair(pair, runs, roles, evidence, sites, af)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from pathlib import Path
@@ -11,31 +10,34 @@ from . import hla_shared
 from .console import silent
 from .hla_rank import GENES, rank_hla
 from .hla_ranking import ont_extension
+from .libraries import RNA_ASSAYS, technology
 
 
 def _source(run):
-    if run["assay"] == "RNA":
+    if run["assay"] in RNA_ASSAYS:
         return "rna"
     return run["role"]
 
 
-def _representatives(runs):
-    """Keep one run per extraction and specimen/assay, separating normal WGS technologies."""
+def _representatives(runs, *, shared=False):
+    """Retain independent technologies only with distinct declared extractions."""
     selected = {}
     extractions = set()
     measured = defaultdict(set)
     for key in sorted(runs, key=lambda k: (-runs[k]["covered_sites"], k)):
         run = runs[key]
-        group = run["specimen"], run["assay"]
-        technology = "other"
-        if run["assay"] == "WGS" and _source(run) == "normal":
-            technology = _platform(run.get("platform", ""))
+        extraction = run.get("extraction")
+        assay = "RNA" if run["assay"] in RNA_ASSAYS else run["assay"]
+        group = run["specimen"], run["assay"] if shared else assay
+        separate = shared or (assay == "WGS" and _source(run) == "normal")
+        platform = technology(run.get("platform", "")) if extraction and separate else "other"
         seen = measured[group]
-        repeated = technology in seen or "other" in seen or (seen and technology == "other")
-        if run["extraction"] in extractions or repeated:
+        repeated = platform in seen or "other" in seen or (seen and platform == "other")
+        if extraction in extractions or repeated:
             continue
-        extractions.add(run["extraction"])
-        seen.add(technology)
+        if extraction:
+            extractions.add(extraction)
+        seen.add(platform)
         selected[key] = run
     return selected
 
@@ -43,7 +45,7 @@ def _representatives(runs):
 def _confirmed_extension(runs, usable, anchor):
     """An ONT singleton can gain a partner with independent normal short-read WES."""
     source = runs[anchor]
-    if source["assay"] != "WGS" or _platform(source.get("platform", "")) != "ont":
+    if source["assay"] != "WGS" or technology(source.get("platform", "")) != "ont":
         return None
     original = usable[anchor]
     pair = ont_extension(original)
@@ -58,7 +60,9 @@ def _confirmed_extension(runs, usable, anchor):
         if (
             _source(run) == "normal"
             and run["assay"] == "WES"
-            and _platform(run.get("platform", "")) == "short"
+            and technology(run.get("platform", "")) == "short"
+            and source.get("extraction")
+            and run.get("extraction")
             and source["extraction"] != run["extraction"]
             and ont_extension(original, locus) == pair
         ):
@@ -248,7 +252,7 @@ def _decide(runs, loci):
         if not (
             set(original["calls"]) <= set(proposed)
             and (screened or close)
-            and len({runs[k]["assay"] for k in other}) >= 2
+            and len({"RNA" if _source(runs[k]) == "rna" else runs[k]["assay"] for k in other}) >= 2
         ):
             return dict(result, status="unresolved", calls=[])
     elif not close or (original["status"] == "pair" and len(other) < 2):
@@ -276,11 +280,11 @@ def _compare_run(decision, locus):
 
 
 def _combine(runs, rankings, *, evidence=None):
-    representatives = _representatives(runs)
     shared = evidence is not None
+    representatives = _representatives(runs, shared=shared)
     if shared:
         representatives = {
-            k: dict(run, technology=_platform(run.get("platform", "")), source=_source(run))
+            k: dict(run, technology=technology(run.get("platform", "")), source=_source(run))
             for k, run in representatives.items()
         }
     results = {}
@@ -326,15 +330,6 @@ def _combine(runs, rankings, *, evidence=None):
     return result
 
 
-def _platform(value):
-    name = value.lower()
-    if re.search(r"(?<![a-z])ont(?![a-z])", name) or "nanopore" in name:
-        return "ont"
-    if "hifi" in name:
-        return "hifi"
-    return "short" if "illumina" in name else "other"
-
-
 def joint_hla(
     report,
     runs,
@@ -356,12 +351,12 @@ def joint_hla(
     if not any(_source(run) == "normal" for run in sources.values()):
         return dict(status="no_normal_dna", loci={})
     ranked = {}
-    evidence = {k: {} for k in _representatives(sources)} if shared else None
+    evidence = {k: {} for k in _representatives(sources, shared=True)} if shared else None
     for index, (key, run) in enumerate(runs.items(), 1):
         progress(f"Ranking HLA for library {index}/{len(runs)}  {run['assay']}")
         assay = run["assay"].lower()
         ref = root / run["reference_filename"] if "reference_filename" in run else reference
-        platform = _platform(run["platform"])
+        platform = technology(run["platform"])
         ranked[key] = rank_hla(
             root / run["path"],
             assay=assay,
@@ -369,7 +364,7 @@ def joint_hla(
             realign=realign and platform == "short" and _source(sources[key]) == "normal",
             genome_build=run["build"],
             reference_filename=ref,
-            hla_fasta=coding if assay == "rna" else genomic,
+            hla_fasta=coding if run["assay"] in RNA_ASSAYS else genomic,
             limit=15,
             hla_cache=hla_cache,
             _evidence=evidence.get(key) if evidence is not None else None,

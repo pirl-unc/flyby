@@ -1,19 +1,24 @@
-# Alternative class I calls and WES calibration in 0.2.26
+# Single-library HLA ranking
 
-Run `flyby rank-hla` on one indexed BAM or CRAM. This is a research report.
-The existing caller and allele-loss rules are unchanged. Use
+Run `flyby rank-hla` on one indexed BAM or CRAM. Use
 `flyby[bam]` for CRAM, with the correct reference and build.
 
 ```sh
 flyby rank-hla --bam sample.bam --assay wes --platform short \
     --genome-build GRCh37 --calibration benchmarks/hla_wes_grch37.json -o rank.json
 flyby rank-hla --bam sample.bam --assay wgs --platform hifi -o hifi.json
+flyby rank-hla --bam cells.bam --assay scRNA --platform ILMN --summary -o cells.json
 ```
 
 Python exposes the same interface through
 `flyby.rank_hla("sample.bam", assay="rna", platform="ont")`.
 Provide a local `hla_fasta` or use the pinned default reference.
 Reports contain potentially identifying allele information. Control access.
+
+For scRNA, Flyby requires corrected cell and UMI tags. It takes one primary
+read per cell and UMI per locus. Check `molecule_counts` for missing tags
+or sparse coverage. See the [assay and platform guide](patient.md#one-entry-per-specimen).
+This path is experimental and has synthetic test coverage only.
 
 ## How to read the output
 

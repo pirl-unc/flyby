@@ -37,6 +37,11 @@ def _hla_table(report, *, joint):
             from .hla_rank import stratum
 
             review = stratum(row) != "separated"
+            if counts := row.get("molecule_counts"):
+                notes.append(
+                    f"{gene}   {counts['molecules']} molecules, "
+                    f"{counts['tagged']}/{counts['alignments']} alignments tagged"
+                )
             if status == "pair" and review:
                 notes.append(f"{gene}   tied or poorly separated alternatives")
             if row.get("ont_extension", {}).get("changed"):
@@ -74,11 +79,14 @@ def _hla_table(report, *, joint):
 
 def summary(command: str, result: dict) -> str:
     if command == "rank-hla":
+        assay = "scRNA" if result["assay"] == "scrna" else result["assay"].upper()
         lines = [
-            f"HLA ranking   {result['assay'].upper()}   {result['platform']} reads",
+            f"HLA ranking   {assay}   {result['platform']} reads",
             "",
             *_hla_table(result, joint=False),
         ]
+        if result["assay"] == "scrna":
+            lines.insert(1, "One alignment per cell and UMI per locus. Requires CB and UB tags.")
     elif command == "patient":
         qc = "review required" if result["review_required"] else "passed"
         labels = {"match": "Matched", "conflict": "Conflicts", "review": "Review", "insufficient": "Insufficient"}
@@ -87,6 +95,8 @@ def summary(command: str, result: dict) -> str:
             f"Specimens   {len(result['specimens'])}   Libraries   {len(result['runs'])}",
             f"Identity   {qc}   {counts or 'no comparisons'}",
         ]
+        if any(r.get("assay") == "scRNA" and not r.get("covered_sites") for r in result["runs"]):
+            lines.append("No covered scRNA markers in at least one run. Check CB and UB tags and panel overlap.")
         if result["review_required"]:
             if any("dna_mixture_signal" in pair["flags"] for pair in result["pairs"]):
                 lines.append("Possible DNA mixture. Review the per-pair mixture estimates.")

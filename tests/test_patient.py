@@ -99,7 +99,7 @@ def test_manifest_as_of_and_shared_material(tmp_path, monkeypatch):
         (tmp_path / run["path"]).touch()
     seen = []
 
-    def collect(alignment, sites, build, ref, on_window=None, pool=None):
+    def collect(alignment, sites, build, ref, on_window=None, pool=None, pseudobulk=False):
         seen.append(alignment)
         return np.column_stack((np.full(len(sites), 40), np.arange(len(sites)) % 3 * 20))
 

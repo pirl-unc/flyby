@@ -86,6 +86,7 @@ class _RunHelp(argparse.RawDescriptionHelpFormatter):
             "normal_bam",
             "somatic_vcf",
             "germline_vcf",
+            "purity",
             "targets",
             "depth_bins",
             "sv_vcf",
@@ -257,7 +258,10 @@ def _arguments(p: argparse.ArgumentParser, command: str, advanced: bool) -> None
         if field.name == "max_clonality_variants":
             flags.append("--max-variants")
         kind = {"int": int, "float": float, "str": str}[str(field.type).split()[0]]
-        parameters.add_argument(*flags, type=kind, help=f"Default {field.default}" if advanced else argparse.SUPPRESS)
+        help_text = f"Default {field.default}" if advanced else argparse.SUPPRESS
+        if field.name == "purity":
+            help_text = "Condition on an independent tumor DNA fraction, e.g. 0.25."
+        parameters.add_argument(*flags, type=kind, help=help_text)
 
 
 def _hla_commands(sub):

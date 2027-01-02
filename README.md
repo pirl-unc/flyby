@@ -34,7 +34,9 @@ flyby patient --manifest case.yaml --sites-vcf panel.vcf.gz \
 Every library pair must pass identity checks before Flyby combines evidence.
 Check `review_required` and any mixture signals first. Shared HLA needs
 normal DNA. Somatic tracking recounts declared tumor markers in each run.
-Use `--as-of-day 42` to see only results available by day 42.
+Add a [known purity](docs/patient.md#compare-samples-with-different-purities)
+to each tumor DNA run to check whether dilution could explain zero ALT
+reads. Use `--as-of-day 42` to see only results available by day 42.
 [Patient inputs and interpretation](docs/patient.md)
 
 ## Inspect one HLA library

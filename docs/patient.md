@@ -304,3 +304,33 @@ Repeated assays remain separate observations. RNA silence, insufficient
 coverage, purity differences and copy-number changes can all affect apparent
 disagreement. These summaries do not establish mutation loss or assign
 lesion identity. See the [checks and limitations](evidence-cycle.md#patient-checks).
+
+### Compare samples with different purities
+
+If you have an independent purity estimate, add `purity: 0.08` to the
+corresponding **tumor DNA run**. Give a fraction in (0, 1]. Leave it out
+when unknown. See [two example visits](../examples/case.yaml).
+
+Suppose a marker has 40 ALT reads out of 100 in an 80% pure biopsy. A
+second biopsy at 2% purity has 100 reads and no ALT. Even a mutation in
+every tumor cell could give zero reads at that depth. Flyby keeps the
+observed zero and counts this comparison in `inconclusive_other`.
+`purity_limited_markers` lists the affected marker IDs. At depth 2,000
+the same zero clears the sensitivity check.
+
+The check only restricts one-sided observations that passed the normal
+and 5% depth checks. It applies when the run with zero reads supporting
+the variant has a supplied purity. Flyby takes the lower end of a 95%
+Wilson interval on the positive run's allele fraction, divides by that
+run's purity (1 when unknown), caps at 0.5 and multiplies by the other
+run's purity. The one-sided 95% upper bound for the zero must be at or
+below that projection. The diploid model applies to autosomes. X markers
+are inconclusive under this check. The original 5% rule still applies
+when the zero run lacks a purity estimate.
+
+This is a sensitivity check under unchanged tumor cell fraction with
+one mutant copy and independent sampling. Copy number, biased mapping,
+uncertain purity or subclones can violate these assumptions. A one-sided
+observation cannot establish mutation loss. The summary displays up to
+eight pairs by report library number, with the earlier day first within
+each pair. JSON retains all pairs in manifest order.

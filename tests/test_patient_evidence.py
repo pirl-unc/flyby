@@ -159,6 +159,17 @@ def test_track_measurements_preserves_depth_visit_and_assay(tmp_path, monkeypatc
     assert result["normal_checks"][0]["strong_normal_support"] == 1
     assert "somatic" not in profile_patient(path, panel)
 
+    case = yaml.safe_load(path.read_text())
+    case["runs"][3]["purity"] = 0.02
+    path.write_text(yaml.safe_dump(case))
+    low = profile_patient(path, panel, track_somatic=True)
+    assert low["runs"][3]["purity"] == 0.02
+    assert low["somatic"]["markers"] == result["markers"]
+    (pair,) = low["somatic"]["tumor_dna_pairs"]
+    assert pair["purity_limited_markers"] == [result["markers"][2]["marker"]]
+    assert (pair["left_only"], pair["right_only"], pair["inconclusive_other"]) == (0, 1, 2)
+    assert "purity" not in json.dumps(profile_patient(path, panel, as_of_day=5))
+
 
 def test_marker_validation_and_zero_power(tmp_path):
     assert _observation(0, 0)["fraction"] is None

@@ -23,6 +23,54 @@ class Progress:
             print(f"[{minutes:02}:{seconds:02}] {message}", file=sys.stderr, flush=True)
 
 
+def _table(rows):
+    widths = [max(map(len, col)) for col in zip(*rows, strict=True)]
+    return ["  ".join(s.ljust(w) for s, w in zip(row, widths, strict=True)).rstrip() for row in rows]
+
+
+def _somatic_summary(result):
+    somatic = result["somatic"]
+    lines = ["", f"Somatic markers   {len(somatic['markers'])}   {somatic['status'].replace('_', ' ')}"]
+    pairs = somatic.get("tumor_dna_pairs", [])
+    if not pairs:
+        return lines
+    days = {v["id"]: v["day"] for v in result["visits"]}
+    samples = {s["id"]: days[s["visit"]] for s in result["specimens"]}
+    order = {r["id"]: (samples[r["specimen"]], i) for i, r in enumerate(result["runs"], 1)}
+
+    def label(key):
+        day, index = order[key]
+        return f"#{index} d{day}"
+
+    rows = [("First", "Second", "Both", "First only", "Second only", "Unclear", "Neither", "Excluded")]
+    for pair in pairs[:8]:
+        a, b = pair["left"], pair["right"]
+        x, y = pair["left_only"], pair["right_only"]
+        if order[b] < order[a]:
+            a, b, x, y = b, a, y, x
+        rows.append(
+            (
+                label(a),
+                label(b),
+                str(pair["shared"]),
+                str(x),
+                str(y),
+                str(pair["inconclusive_other"]),
+                str(pair["neither_supported"]),
+                str(pair["excluded_normal"]),
+            )
+        )
+    lines.extend(["Tumor DNA by library number and collection day", *_table(rows)])
+    if len(pairs) > 8:
+        lines.append(f"Showing 8 of {len(pairs)} comparisons.")
+    limited = sum(len(p.get("purity_limited_markers", [])) for p in pairs)
+    if limited:
+        lines.append(f"Unclear after checking purity and depth   {limited}")
+    lines.append("Only = support in one run and a well-covered zero in the other.")
+    lines.append("Excluded = inadequate or conflicting normal evidence.")
+    return lines
+
+
 def _hla_table(report, *, joint):
     if not report["loci"]:
         return []
@@ -65,8 +113,7 @@ def _hla_table(report, *, joint):
                 "prior_reversal": "reference credit changed the leader",
             }
             notes.append(f"{gene}   " + ", ".join(labels.get(reason, reason.replace("_", " ")) for reason in reasons))
-    widths = [max(map(len, col)) for col in zip(*rows, strict=True)]
-    lines = ["  ".join(s.ljust(w) for s, w in zip(row, widths, strict=True)).rstrip() for row in rows]
+    lines = _table(rows)
     if notes:
         from textwrap import wrap
 
@@ -116,8 +163,8 @@ def summary(command: str, result: dict) -> str:
                         *_hla_table(joint, joint=True),
                     ]
                 )
-        if somatic := result.get("somatic"):
-            lines.extend(["", f"Somatic markers   {len(somatic['markers'])}   {somatic['status'].replace('_', ' ')}"])
+        if result.get("somatic"):
+            lines.extend(_somatic_summary(result))
     else:
         purity = result["purity"]
         lines = [

@@ -110,6 +110,7 @@ def _compact(data):
                     "path",
                     "extraction",
                     "capture",
+                    "purity",
                     "available_day",
                     "somatic_vcf",
                     "somatic_available_day",
@@ -166,6 +167,12 @@ def _manifest(path: Path, as_of_day: int | None) -> dict:
         if sample is None:
             raise ValueError(f"Invalid specimen or assay for {key}")
         validate_build(run["build"])
+        if "purity" in run:
+            purity = run["purity"]
+            if sample["role"] != "tumor" or run["assay"] in RNA_ASSAYS:
+                raise ValueError(f"Supply purity only on tumor DNA runs: {key}")
+            if type(purity) not in (float, int) or not 0 < purity <= 1:
+                raise ValueError(f"Expected purity as a fraction in (0, 1] for {key}")
         day = visits[sample["visit"]]["day"]
         available = run.get("available_day", day)
         if type(available) is not int or available < day:
@@ -256,6 +263,7 @@ def _fingerprints(runs, root, reference_filename, sites, build, progress, pool):
                 "platform",
                 "build",
                 "capture",
+                "purity",
                 "available_day",
             )
             if f in run

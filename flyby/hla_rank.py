@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
-from functools import lru_cache
+from collections.abc import Callable, Iterable
+from functools import lru_cache, partial
 from pathlib import Path
 
+from . import library_cache
 from .common import open_text, validate_build
-from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences
-from .hla_ranking import Ranking
+from .console import silent
+from .hla import fetch_imgt_hla_fasta, hla_region, iter_bam_region_sequences, iter_molecule_sequences
+from .hla_index import indexed_locus
+from .hla_pairs import FragmentEvidence
+from .hla_ranking import Ranking, ont_extension
+from .hla_realign import MAX_PAIRS, recheck
 from .hla_typing import infer_hla_candidates, load_hla_panel
+from .libraries import RNA_ASSAYS, assay_name, technology
 
 GENES = ("HLA-A", "HLA-B", "HLA-C")
 MODEL = "flyby-sets-v1"
@@ -59,50 +65,128 @@ def rank_hla(
     platform: str,
     genome_build: str = "GRCh38",
     hla_fasta: str | Path | None = None,
+    hla_cache: str | Path | None = None,
     reference_filename: str | Path | None = None,
     limit: int = 5,
     rescue: bool = False,
+    realign: bool = False,
+    extend_ont: bool = False,
     calibration: str | Path | None = None,
     genes: Iterable[str] = GENES,
+    progress: Callable[[str], None] = silent,
+    _library_cache: str | Path | None = None,
+    _evidence: dict[str, FragmentEvidence] | None = None,
 ) -> dict:
     """Rank independent blind alternatives. Keep fallback and singleton evidence explicit."""
     validate_build(genome_build)
-    if assay not in ("wes", "wgs", "rna") or platform not in ("short", "hifi", "ont", "other"):
-        raise ValueError("Expected wes, wgs or rna and short, hifi, ont or other")
+    assay = assay_name(assay)
+    rna = assay in RNA_ASSAYS
+    assay = assay.lower()
+    platform = technology(platform, strict=True)
     if rescue and (assay, platform) != ("wes", "short"):
         raise ValueError("The experimental support rule applies to short-read exomes only")
     genes = tuple(genes)
     if not genes or len(set(genes)) != len(genes) or not set(genes) <= set(GENES):
         raise ValueError("Choose distinct HLA-A, HLA-B or HLA-C loci")
-    path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=assay != "rna")).resolve()
+    if realign and (platform != "short" or rna or "HLA-B" not in genes or rescue or calibration):
+        raise ValueError("Realignment requires short-read WES or WGS HLA-B without rescue or calibration")
+    if extend_ont and (assay, platform) != ("wgs", "ont"):
+        raise ValueError("The ONT extension requires ONT WGS")
+    if not 1 <= limit <= 25:
+        raise ValueError("Expected 1 to 25 ranked genotype sets")
+    progress("Preparing HLA reference")
+    path = Path(hla_fasta or fetch_imgt_hla_fasta(genomic=not rna)).resolve()
     stat = path.stat()
     digest = _digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    panel = load_hla_panel(path)
+    cache = Path(hla_cache).resolve() if hla_cache is not None else None
+    if calibration is not None:
+        _library_cache = None
+    if _library_cache and not cache:
+        cache = Path(_library_cache).resolve() / "indexes"
+    entry = library_cache.entry(
+        _library_cache,
+        bam,
+        reference_filename,
+        assay,
+        genome_build,
+        "hla",
+        digest,
+        platform,
+        limit,
+        genes,
+        rescue,
+        realign,
+        extend_ont,
+    )
+    if entry and cache and (saved := library_cache.load(entry)):
+        if _evidence is not None:
+            for gene in genes:
+                index = indexed_locus(cache, path, digest, gene)
+                _evidence[gene] = library_cache.unpack(saved["fragments"][gene], index, rna)
+        return saved["ranking"]
+    if entry and _evidence is None:
+        _evidence = {}
+    panel = {} if cache else load_hla_panel(path)
     method = dict(model=MODEL, build=genome_build, sha256=digest, rescue=rescue)
     loci = {}
-    for gene in genes:
-        ranking = Ranking(limit=limit)
-        choices = {name: seq for name, seq in panel.items() if name.startswith(gene + "*")}
+    for index_number, gene in enumerate(genes, 1):
+        progress(f"Ranking {gene}  {index_number}/{len(genes)}")
+        check = realign and gene == "HLA-B"
+        # Inspect one extra pair for truncation and two rejected pairs for ONT ties.
+        internal_limit = MAX_PAIRS + 1 if check else 2 if extend_ont else 1
+        ranking = Ranking(limit=max(limit, internal_limit))
+        index = indexed_locus(cache, path, digest, gene) if cache else None
+        choices = (
+            index.references if index else {name: seq for name, seq in panel.items() if name.startswith(gene + "*")}
+        )
         if not choices:
             raise ValueError(f"Missing {gene} reference sequences")
-        seqs = iter_bam_region_sequences(
-            bam,
-            hla_region(gene, genome_build),
-            gene=gene,
-            reference_filename=reference_filename,
-            link_mates=assay == "wes",
-        )
+        region = hla_region(gene, genome_build)
+        stats = {}
+        if assay == "scrna":
+            sequences = partial(
+                iter_molecule_sequences, bam, region, gene=gene, reference_filename=reference_filename, stats=stats
+            )
+        else:
+            sequences = partial(
+                iter_bam_region_sequences,
+                bam,
+                region,
+                gene=gene,
+                reference_filename=reference_filename,
+                link_mates=assay == "wes",
+            )
         calls = infer_hla_candidates(
-            seqs,
-            choices,
-            genomic=assay != "rna",
-            rna=assay == "rna",
+            sequences(),
+            index or choices,
+            genomic=not rna,
+            rna=rna,
             wes=assay == "wes",
             ranking=ranking,
             rescue=rescue,
+            _evidence=_evidence,
         )
-        loci[gene] = ranking.finish(calls)
+        locus = ranking.finish(calls)
+        if stats:
+            locus["molecule_counts"] = stats
+        if check:
+            progress("Checking HLA-B realignment criteria")
+            # The second iterator is lazy. Only close calls reopen this region.
+            locus["realignment"] = recheck(
+                locus, ranking.templates, choices, sequences(), challenger=ranking.challenger, wes=assay == "wes"
+            )
+        if extend_ont:
+            proposed = ont_extension(locus)
+            locus["ont_extension"] = dict(calls=proposed, changed=proposed != locus["calls"])
+        if ranking.limit > limit:
+            for field in ("alternatives", "screened"):
+                if field in locus:
+                    locus[field] = locus[field][:limit]
+        loci[gene] = locus
     report = dict(schema="flyby-hla-ranking-v1", method=method, assay=assay, platform=platform, loci=loci)
+    if entry and _evidence is not None:
+        fragments = {g: library_cache.pack(_evidence[g]) for g in genes}
+        library_cache.save(entry, dict(ranking=report, fragments=fragments))
     if calibration is not None:
         with open_text(calibration) as src:
             table = json.load(src)

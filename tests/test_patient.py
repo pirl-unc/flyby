@@ -99,7 +99,7 @@ def test_manifest_as_of_and_shared_material(tmp_path, monkeypatch):
         (tmp_path / run["path"]).touch()
     seen = []
 
-    def collect(alignment, sites, build, ref):
+    def collect(alignment, sites, build, ref, on_window=None, pool=None, pseudobulk=False):
         seen.append(alignment)
         return np.column_stack((np.full(len(sites), 40), np.arange(len(sites)) % 3 * 20))
 
@@ -164,7 +164,9 @@ def test_panel_pileup_excludes_other_bases_and_multiple_samples(tmp_path):
             rec.mapping_quality = 60
             out.write(rec)
     pysam.index(str(path))
-    assert fingerprint(path, sites, "GRCh38").tolist() == [[2, 1]]
+    updates = []
+    assert fingerprint(path, sites, "GRCh38", on_window=updates.append).tolist() == [[2, 1]]
+    assert updates == [1]
     with pytest.raises(ValueError, match="build"):
         fingerprint(path, sites, "GRCh37")
     header["RG"] = [{"ID": "1", "SM": "N1"}, {"ID": "2", "SM": "N2"}]
@@ -172,3 +174,81 @@ def test_panel_pileup_excludes_other_bases_and_multiple_samples(tmp_path):
         pass
     with pytest.raises(ValueError, match="Multiple samples"):
         fingerprint(path, sites, "GRCh38")
+
+
+def test_parallel_panel_preserves_marker_order_missing_observations_and_progress(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    pysam = pytest.importorskip("pysam")
+    path = tmp_path / "counts.bam"
+    header = {"SQ": [{"SN": "1", "LN": 248956422}]}
+    sites = [Variant("chr1", 1 + i * 250000, "A", "C") for i in range(97)]
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for i, v in enumerate(sites):
+            for j in range(i % 11):
+                read = pysam.AlignedSegment()
+                read.query_name = f"{i}-{j}"
+                read.query_sequence = "CA" if j % 2 else "AA"
+                read.query_qualities = [35] * 2
+                read.reference_id = 0
+                read.reference_start = v.pos - 1
+                read.cigarstring = "2M"
+                read.mapping_quality = 60
+                out.write(read)
+    pysam.index(str(path))
+    sites.append(Variant("chr2", 1, "A", "C"))
+    sites.reverse()
+    expected = fingerprint(path, sites, "GRCh38")
+    updates = []
+    with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
+        result = fingerprint(path, sites, "GRCh38", on_window=updates.append, pool=pool)
+    np.testing.assert_array_equal(expected, result)
+    assert updates[-1] == len(sites) and len(updates) >= 3
+    assert all(a < b for a, b in pairwise(updates))
+    assert result[0].tolist() == [0, 0] and result[1].tolist() == [8, 4]
+
+
+def test_many_library_scores_reuse_likelihoods_without_changing_pair_specific_evidence(monkeypatch):
+    from itertools import combinations
+
+    from flyby import fingerprint as module
+
+    rng = np.random.default_rng(34)
+    sites = [Variant(f"chr{i % 5 + 1}", 1 + i * 250000, "A", "C") for i in range(513)]
+    af = rng.uniform(0.2, 0.8, len(sites))
+    geno = rng.binomial(2, af) / 2
+    evidence = {}
+    imbalance = {}
+    for i in range(9):
+        depth = rng.integers(0, 60 if i else 9, len(sites))
+        alt = rng.binomial(depth, geno if i % 3 else 1 - geno)
+        evidence[i] = np.column_stack((depth, alt))
+        imbalance[i] = bool(i % 2)
+    expected = [
+        (
+            a,
+            b,
+            compare_fingerprints(
+                sites, af, evidence[a], evidence[b], left_imbalance=imbalance[a], right_imbalance=imbalance[b]
+            ),
+        )
+        for a, b in combinations(evidence, 2)
+    ]
+    calls = []
+    original = module._likelihoods
+
+    def prepare(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(module, "_likelihoods", prepare)
+    with np.errstate(all="raise"):
+        assert list(module.compare_panel(sites, af, evidence, imbalance)) == expected
+    assert len(calls) == len(evidence)
+
+
+@pytest.mark.parametrize("workers", [0, -1, 1.5, True])
+def test_invalid_reader_count_is_rejected_before_io(workers):
+    with pytest.raises(ValueError, match="workers"):
+        profile_patient("absent", "absent", workers=workers)

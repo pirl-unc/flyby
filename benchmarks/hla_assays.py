@@ -22,13 +22,20 @@ HG002 = ("01:01", "26:01", "35:08", "38:01", "04:01", "12:03")
 
 
 def load_truth(path):
+    """Repeated donors can have separate records for class I and class II."""
+    labels = {}
     with path.open() as handle:
-        rows = {d: fields for d, _, *fields in csv.reader(handle, delimiter=" ")}
-    rows["HG002"] = HG002
-    return {
-        d: {gene: resolved_pair(gene, fields[i * 2 : i * 2 + 2]) for i, gene in enumerate(GENES)}
-        for d, fields in rows.items()
-    }
+        for donor, _, *fields in csv.reader(handle, delimiter=" "):
+            row = labels.setdefault(donor, dict.fromkeys(GENES))
+            for i, gene in enumerate(GENES):
+                pair = resolved_pair(gene, fields[2 * i : 2 * i + 2])
+                if not pair:
+                    continue
+                if row[gene] and row[gene] != pair:
+                    raise ValueError(f"Conflicting resolved labels for {donor} {gene}")
+                row[gene] = pair
+    labels["HG002"] = {g: resolved_pair(g, HG002[2 * i : 2 * i + 2]) for i, g in enumerate(GENES)}
+    return labels
 
 
 def validate(path, row):
@@ -38,6 +45,10 @@ def validate(path, row):
     with pysam.AlignmentFile(path) as src:
         if not src.has_index() or src.mapped != int(row["mapped"]):
             raise ValueError(f"Missing index or unexpected mapped count at {path}")
+        if row.get("split") == "vienna":
+            groups = src.header.to_dict().get("RG", [])
+            if not groups or any(g.get("SM") != row["donor"] or g.get("PL") != "ONT" for g in groups):
+                raise ValueError(f"Check the Vienna sample and platform at {path}")
         chrom = "chr6" if "chr6" in src.references else "6"
         if src.get_reference_length(chrom) != size:
             raise ValueError(f"Unexpected assembly at {path}")
@@ -50,13 +61,16 @@ def prepare(path, row, reference):
         return
     rna = row["assay"] == "rna"
     wgs = row["assay"] == "wgs"
-    if wgs and reference is None:
+    vienna = row.get("split") == "vienna"
+    if (wgs or vienna) and reference is None:
         raise ValueError("Supply the GRCh38 CRAM reference with --reference")
     host = "giab" if row["donor"] == "HG002" else "1000genomes"
     if row.get("split") == "long":
         host = "1000g-ont"
     url = (GEUVADIS if rna else f"https://{host}.s3.amazonaws.com/") + row["source"]
-    opts = ["-T", str(reference.resolve())] if wgs else []
+    if vienna:
+        url = "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1KG_ONT_VIENNA/hg38/" + row["source"]
+    opts = ["-T", str(reference.resolve())] if wgs or vienna else []
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         dest = Path(tmp).resolve() / path.name
         # A BED file avoids treating colons inside HLA contig names as coordinates.

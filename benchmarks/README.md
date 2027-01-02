@@ -388,3 +388,167 @@ read. Long reads use the [capture simulator](hla_capture.py) and remain
 separate from combination. These error settings are not platform models.
 The combination retained an already correct WES anchor. This result alone
 cannot establish a benefit over normal DNA.
+
+## Selective realignment and ONT comparisons
+
+See [results and limitations](../docs/evidence-cycle.md#results-in-0229).
+Use a checkout with samtools, `flyby[realign]`, the GRCh38 full analysis
+reference and a new output directory per call step. The comparison uses
+the same independent [1000 Genomes typing](https://doi.org/10.1371/journal.pone.0097282)
+and IPD 3.65.0 as ranked validation. No typing file is opened during calls.
+
+**HLA-B.** For the [55 additional exomes](hla_realign.tsv), exclude
+documented families from geuvadis, hla_assays, hla_exomes, hla_validation
+and hla_b. Require a resolved B label, pedigree entry and high-coverage
+genome availability, then retain one per family ordered by SHA-256 of
+`flyby-29` plus donor ID. Use the phase 3 exome alignment. Add
+`--development` to all three steps with a different output directory
+to repeat the comparison on the earlier 156 exomes.
+
+```sh
+data=out/validation
+python -m benchmarks.hla_realign prepare "$data" out/check-b
+python -m benchmarks.hla_realign call "$data" out/check-b
+python -m benchmarks.hla_realign score "$data" out/check-b
+```
+
+**ONT.** Use the [Vienna collection](https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1KG_ONT_VIENNA/),
+described by [Schloissnig, Pani et al.](https://doi.org/10.1038/s41586-025-09290-7)
+and in the [project preprint](https://doi.org/10.1101/2024.04.18.590093).
+The [45-donor set](hla_vienna.tsv) excludes the earlier families and
+the 55 new exomes. Require at least one labeled locus and take the first
+eligible donor per family in lexical order. The [matched set](hla_vienna_matched.tsv)
+instead requires a prior exome and excludes previous long-read donors.
+The paired benchmark reuses registered exomes with known donor IDs. It
+calls the joint decision function directly. The `without_platform` arm masks the ONT
+platform to disable the platform-specific branch. For the historical
+combination rule use commit `ce49d47`.
+The reported gains and losses use ONT alone as the comparator.
+
+```sh
+data=out/validation
+ref=/path/to/GRCh38_full_analysis_set_plus_decoy_hla.fa
+python -m benchmarks.hla_validation prepare "$data" --split vienna --reference "$ref"
+python -m benchmarks.hla_validation call "$data" out/vienna --split vienna
+python -m benchmarks.hla_validation score "$data" out/vienna --split vienna
+python -m benchmarks.hla_ont prepare "$data" out/paired --reference "$ref"
+python -m benchmarks.hla_ont call "$data" out/paired
+python -m benchmarks.hla_ont score "$data" out/paired
+```
+
+**Patient screening.** Run the following with no read files to reproduce
+the count-level DNA mixture experiment. The denominator includes samples
+that never reach the numerical fit.
+
+```sh
+python -m benchmarks.mixtures --sites 500 --depth 40 --repeats 500 --seed 250126
+```
+
+## Matched genomic libraries
+
+Use `samtools`, an editable checkout with `.[realign]`, the GRCh38 full
+analysis set plus decoy HLA and the [registered slices](hla_multimodal.tsv).
+Keep the prediction directory separate for each version. Use the same
+IPD 3.65.0 genomic reference, typing table and CIWD catalog throughout.
+The examples use a local reference and two cached public tables. The
+prepare step reads indexed intervals over the network. Calling is offline
+and never opens the labels.
+
+```sh
+data=out/multimodal
+ref=/path/to/GRCh38_full_analysis_set_plus_decoy_hla.fa
+python - <<'PY'
+from pathlib import Path
+import datacache
+from benchmarks.donors import CIWD, TYPES
+from flyby.hla import fetch_imgt_hla_fasta
+data = Path("out/multimodal")
+data.mkdir(exist_ok=True, parents=True)
+for name, url in [("truth.tsv", TYPES), ("ciwd.csv", CIWD)]:
+    if not (data / name).exists():
+        datacache.fetch_file(url, destination=str(data / name))
+if not (data / "hla_gen.fasta").exists():
+    (data / "hla_gen.fasta").symlink_to(fetch_imgt_hla_fasta("3650", genomic=True).resolve())
+PY
+for group in new additional paired vienna long catalog; do
+  python -m benchmarks.hla_multimodal prepare "$group" "$data" out/ranks --reference "$ref"
+  python -m benchmarks.hla_multimodal call "$group" "$data" out/ranks
+  python -m benchmarks.hla_multimodal score "$group" "$data" out/ranks
+done
+python -m benchmarks.hla_multimodal score paired "$data" out/ranks --include ont wes
+python -m benchmarks.hla_multimodal score long "$data" out/ranks --include hifi wgs wes
+```
+
+The new group retained one donor per unused pedigree with a resolved
+class I locus and an available high-coverage Illumina genome, ordered by
+SHA-256 of `flyby30` plus donor ID. Exclude earlier benchmark families
+and the catalog follow-up. The additional group pairs 106 earlier exomes
+with new genomes. The paired and Vienna groups reuse previously studied
+ONT libraries. The long group uses prior long-read donors with both
+short-read assays, one per family. The catalog group targets non-common
+CIWD names including donors with partial labels. Use the frozen manifest
+for membership. Historical selection preceded the duplicate-label fix.
+
+Score with known donor links and one assumed independent extraction per
+assay. Use the same two or three inputs across comparisons. Unresolved
+truth is excluded. A tied independent prediction fails exactness unless
+a recheck explicitly resolves it. `joint_gains` and `joint_losses` are
+paired changes relative to that row's method. CIWD counts measure
+two-field names recovered at resolved loci. See [results and limits](../docs/multimodal-hla.md).
+
+## Shared fragment scoring
+
+Follow the setup in [matched genomic libraries](#matched-genomic-libraries)
+through the reference and table downloads. Use IPD 3.65.0 for both panels.
+The registered inputs combine [genomic libraries](hla_multimodal.tsv),
+[12 earlier RNA donors](hla_assays.tsv) [17 additional families](hla_shared.tsv) and
+[follow-up RNA libraries](hla_rna_followup.tsv) linked to the genomic families.
+Use a fresh prediction directory. Calling checks the reference hashes,
+sample counts and builds. Only scoring reads truth labels.
+
+```sh
+python - <<'PY'
+from pathlib import Path
+from flyby.hla import fetch_imgt_hla_fasta
+path = Path("out/multimodal/hla_nuc.fasta")
+if not path.exists():
+    path.symlink_to(fetch_imgt_hla_fasta("3650", genomic=False).resolve())
+PY
+for group in development reserved catalog pilot rna followup; do
+  dir="out/shared/$group"
+  python -m benchmarks.hla_shared prepare "$group" "$data" "$dir" --reference "$ref"
+  python -m benchmarks.hla_shared call "$group" "$data" "$dir" --cache out/shared/index
+  python -m benchmarks.hla_shared score "$group" "$data" "$dir" > "$dir/summary.json"
+done
+```
+
+Development includes the paired cohort and additional families whose
+SHA-256 of `shared31` plus family ID starts with a byte below 128. Reserve
+the other additional families and the new, Vienna and long groups. Keep
+catalog separate. The new RNA manifest selects one eligible previously
+unpaired Geuvadis donor per family in donor order, excluding families
+already used for DNA testing. Call with known links at each library's
+build. Do not use these slices as a patient identity panel.
+
+The follow-up group reuses WES and WGS from the development and reserved
+groups, with an additional Geuvadis library per donor. The group tests a
+new library on existing DNA. Do not pool it with DNA as independent donors.
+Use the archived sample links, the same indexed intervals and the mapped
+counts in the manifest. One planned Geuvadis file (NA11918) failed index
+verification and is excluded.
+
+`shared_gains` and `shared_losses` compare exact sets on the same labels.
+`without_*` omits an assay in three-library groups. `before_normal_guard`
+retains the result before agreement safeguards. In `add_rna/wgs`, compare
+independent WGS with the shared result after omitting WES. The `wes` arm
+omits WGS and the `both` arm compares shared DNA with and without RNA.
+Analogous arms cover ONT and HiFi. A gain corrects a failure and a loss
+introduces one, including withheld calls. `added_assay_pp_95` gives paired
+donor bootstrap intervals in percentage points for each arm. The
+`high_weight_pairs` counts include reported pairs matching the model
+leader with weight at least 0.95. This is an audit threshold only.
+See [paired results](../docs/hla-reliability.md). With a local
+`ciwd.csv`, report name recovery by CIWD category. The percentile interval
+resamples donors with resolved labels 10,000 times with seed 31, keeping
+each donor's paired calls and labels together. See
+[shared scoring and limitations](../docs/shared-hla.md#evaluation).

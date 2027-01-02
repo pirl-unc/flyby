@@ -88,8 +88,17 @@ class SegmentIndex:
     """Logarithmic lookup of disjoint genomic segments by VCF position."""
 
     def __init__(self, cn: CopyNumberResult | None):
+        self._index(cn.segments if cn else ())
+
+    @classmethod
+    def from_segments(cls, segments):
+        index = cls(None)
+        index._index(segments)
+        return index
+
+    def _index(self, segments):
         self.by_chrom: dict[str, list[CopyNumberSegment]] = defaultdict(list)
-        for s in cn.segments if cn else ():
+        for s in segments:
             self.by_chrom[s.chrom].append(s)
         for group in self.by_chrom.values():
             group.sort(key=lambda s: s.start)

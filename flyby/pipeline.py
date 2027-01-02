@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ from .cn import (
     profile_cn,
 )
 from .common import MAX_NORMAL_VAF, dump_yaml, open_text, read_count, validate_build, write_document
+from .console import silent
 from .evidence import clonality_rows, estimate_purity, purity_snvs, sample_qc
 from .hla import count_allele_reads_from_bam, profile_hla, reconcile_rna_counts
 from .hla_typing import cell_allele_counts, hla_from_alignments
@@ -225,6 +226,7 @@ def run(
     settings: Settings | None = None,
     *,
     output_dir: str | Path | None = None,
+    progress: Callable[[str], None] = silent,
     **kwargs: Any,
 ) -> TumorProfile:
     """Profile one specimen. Flat keywords override the corresponding Inputs or Settings fields."""
@@ -233,7 +235,7 @@ def run(
     if inputs is None and isinstance(kwargs.get("screen_result"), ScreenResult):
         kwargs.setdefault("genome_build", kwargs["screen_result"].genome_build)
     inputs = replace(inputs or Inputs(), **{k: v for k, v in kwargs.items() if k not in names})
-    return _profile(inputs, settings, output_dir)
+    return _profile(inputs, settings, output_dir, progress)
 
 
 def _metadata(src: Inputs, cfg: Settings):
@@ -546,7 +548,10 @@ def _cells(
     return sc
 
 
-def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> TumorProfile:
+def _profile(
+    src: Inputs, cfg: Settings, output_dir: str | Path | None, progress: Callable[[str], None] = silent
+) -> TumorProfile:
+    progress("Checking specimen inputs")
     patient_id = src.patient_id
     if output_dir and Path(output_dir).exists() and (not Path(output_dir).is_dir() or any(Path(output_dir).iterdir())):
         raise ValueError(f"Use an empty output directory to avoid mixing runs: {output_dir}")
@@ -616,6 +621,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         raise ValueError("For a shared DNA and RNA VCF, select distinct --tumor-sample and --rna-sample columns")
     if src.normal_bam and src.tumor_bam and Path(src.normal_bam).samefile(src.tumor_bam):
         raise ValueError("Tumor and normal BAM are the same file")
+    if paths or src.reads or src.cell_bam:
+        progress("Measuring read quality")
     read_stats = {
         name: read_qc(
             path,
@@ -639,6 +646,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     bins = load_depth_bins_json(src.depth_bins) if isinstance(src.depth_bins, (str, Path)) else src.depth_bins
     relative = []
     if bins is None and src.tumor_bam and cfg.scan_depth:
+        progress("Checking DNA coverage")
         if cfg.assay != "wgs" and not src.targets:
             warnings.append("Capture CN requires paired depth bins or matched BAMs plus capture BED.")
         elif src.normal_bam:
@@ -658,6 +666,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     if src.germline_vcf:
         if not src.normal_bam or not src.tumor_bam or not bins:
             raise ValueError("Germline BAF requires matched alignments and callable depth bins")
+        progress("Comparing germline alleles")
         bins, concordance = germline_evidence(
             bins,
             src.germline_vcf,
@@ -693,6 +702,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
             if not src.cancer_type_hint:
                 src = replace(src, cancer_type_hint=rna.cancer_type_hint)
     if expression is not None:
+        progress("Analyzing RNA expression")
         prior_rna = rna
         rna = contextualize_rna(
             expression,
@@ -716,7 +726,11 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
                 warnings.append("Recomputed RNA context from supplied expression. Retained prior HLA measurements.")
     if rna:
         warnings.extend(rna.warnings)
+    if src.somatic_vcf or src.coding_vcf or src.sv_vcf or src.variants:
+        progress("Integrating variant evidence")
     events, mutations, bias, rna = _somatic_calls(src, cfg, paths, warnings, rna)
+    if bins or mutations:
+        progress("Estimating copy number and purity" if bins else "Estimating purity")
     cn, estimate = _copy_number(src, cfg, bins, mutations, events, rna, warnings)
     loci = read_gene_bed(src.gene_bed) if src.gene_bed else {}
     annotated = annotate_svs(
@@ -728,6 +742,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         purity=estimate.estimate,
         gene_intervals=loci,
     )
+    if cfg.fit_mutations and mutations:
+        progress(f"Checking clonality for {len(mutations)} mutations")
     fit = _fit_mutations(src, cfg, mutations, cn, estimate, warnings)
     dna = (
         src.hla_dna_counts
@@ -775,6 +791,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
     panel = {}
     hla_backend = "supplied"
     if hla_paths and (cfg.infer_hla or alleles):
+        progress("Measuring HLA evidence")
         counted, panel, notes, hla_backend = hla_from_alignments(
             hla_paths,
             alleles,
@@ -831,6 +848,8 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
                 a.allele: a.rna_reads for a in hla.alleles if a.inferred and a.rna_reads is not None
             },
         )
+    if src.cells is not None:
+        progress("Analyzing single-cell evidence")
     sc = _cells(src, cfg, panel, loci, mutations, warnings)
     background = {}
     if src.background_tpm is not None:
@@ -903,6 +922,7 @@ def _profile(src: Inputs, cfg: Settings, output_dir: str | Path | None) -> Tumor
         warnings=tuple(dict.fromkeys(warnings)),
     )
     if output_dir:
+        progress("Writing specimen reports")
         write_profile(profile, output_dir)
     return profile
 

@@ -1,19 +1,32 @@
-# Alternative class I calls and WES calibration in 0.2.26
+# Single-library HLA ranking
 
-Run `flyby rank-hla` on one indexed BAM or CRAM. This is a research report.
-The existing caller and allele-loss rules are unchanged. Use
+Compare `gap` with `evidence_gap`. The latter excludes reference credit
+and compares the reported set with the strongest sequence-only competitor
+among passing sets, even beyond the display limit. A negative value means
+a different set led on sequence evidence. A reported pair with a margin
+of at least 0.01 but a sequence-only margin below 0.005 gets a
+`reference_sensitive` review flag. Neither margin is a probability.
+
+
+Run `flyby rank-hla` on one indexed BAM or CRAM. Use
 `flyby[bam]` for CRAM, with the correct reference and build.
 
 ```sh
 flyby rank-hla --bam sample.bam --assay wes --platform short \
     --genome-build GRCh37 --calibration benchmarks/hla_wes_grch37.json -o rank.json
 flyby rank-hla --bam sample.bam --assay wgs --platform hifi -o hifi.json
+flyby rank-hla --bam cells.bam --assay scRNA --platform ILMN --summary -o cells.json
 ```
 
 Python exposes the same interface through
 `flyby.rank_hla("sample.bam", assay="rna", platform="ont")`.
 Provide a local `hla_fasta` or use the pinned default reference.
 Reports contain potentially identifying allele information. Control access.
+
+For scRNA, Flyby requires corrected cell and UMI tags. It takes one primary
+read per cell and UMI per locus. Check `molecule_counts` for missing tags
+or sparse coverage. See the [assay and platform guide](patient.md#one-entry-per-specimen).
+This path is experimental and has synthetic test coverage only.
 
 ## How to read the output
 
@@ -46,6 +59,72 @@ without a ranked result.
   reference, assay, platform or build mismatch. Unsupported calls have
   null confidence. Matching those fields cannot guarantee transportability
   to another capture kit, disease state or population.
+
+## Reuse a reference index
+
+```sh
+flyby rank-hla --bam genome.bam --assay wgs --platform short \
+  --hla-cache "$HOME/.cache/flyby/hla" --realign -o ranked.json
+```
+
+Pass `hla_cache=...` to `rank_hla` or `profile_patient` in Python. The first run
+builds one local NumPy archive per requested locus. Later processes verify
+the input FASTA digest and reuse the normalized sequences, family weights
+and 21-mer index. The key includes the index format and mhcgnomes version.
+Changing a reference creates a new index. Archives contain the reference
+data, never sample observations. Use a trusted writable directory, protect
+it like the FASTA itself and remove unused archives to reclaim space.
+The three genomic archives for IPD 3.65.0 used about 328 MiB here.
+Truncated archives are rebuilt. Each write uses a temporary file in the
+destination directory and atomic replacement. Without this option the
+reference cache lasts only for the current process.
+
+## Recheck uncertain calls
+
+The experimental checks preserve the baseline `calls`, `status`
+and ranked lists. Inspect the nested result before using a proposed change.
+Neither check supplies a calibrated probability. See [0.2.29](evidence-cycle.md#results-in-0229) and [0.2.30](multimodal-hla.md).
+
+```sh
+python -m pip install 'flyby[realign]'
+flyby rank-hla --bam exome.bam --assay wes --platform short --realign -o exome.json
+flyby rank-hla --bam genome.bam --assay wgs --platform ont --extend-ont -o genome.json
+```
+
+- `loci.HLA-B.realignment` reopens the WES interval for two to ten
+  eligible pairs within 0.005 of the best score. It skips singletons and
+  larger ties. For each pair, use the best passing template combination
+  from the first search. Search both orientations on each reference by
+  infix edit distance capped at four per end. Up to three edits must leave
+  one of four non-overlapping seeds intact. Use each matching seed to
+  bound the search. As in the word index, N separates sequence stretches.
+  Exclude fragments with more than two stretches or one shorter than 35
+  bases. Both ends must fit the same template. This does not model insert
+  size or base quality. A fragment counts only when one pair explains it
+  within two edits and some other pair fits worse. Charge up to two excess
+  edits per fragment per pair. A margin of at least two over the runner-up
+  yields `agrees` or `revised`, otherwise `inconclusive`. Even one informative
+  fragment can be decisive. The nested list reports the full small set
+  regardless of the displayed baseline limit. Do not combine this option
+  with `--rescue` or calibration.
+- In 0.2.30 short-read WGS and WES at HLA-B have
+  a second trigger. After collapsing passing template pairs, find the
+  unique best set by unadjusted sequence score across **all** eligible
+  sets before applying the display limit. It must share one name with a
+  uniquely ranked pair, explain at least three more fragments and cover at
+  least one additional weighted word. Compare these two pairs directly.
+  WGS uses this trigger alone. WES uses it only with one set in the
+  original 0.005 window. The same edit-margin rule applies. The nested
+  result records `basis` as `sequence_evidence` and includes the challenger.
+  WES links mates within the interval. WGS uses separate read ends.
+  This check can introduce errors and remains opt-in.
+- `ont_extension` is available at each locus for ONT WGS. A singleton can
+  gain a second allele only if the unique leading rejected pair contains
+  the original name, adds 0.10 score, explains two additional weighted
+  fragments over the best singleton and adds at least 50 weighted words
+  and two reciprocal fragments. The nested `changed` field flags the
+  proposal. The alternative is visible even when `--limit 1` is used.
+  The separate [joint rule](joint-hla.md) requires another normal assay.
 
 ## Independent checks
 

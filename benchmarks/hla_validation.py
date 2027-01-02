@@ -19,6 +19,8 @@ from flyby.hla_rank import calibrate, rank_hla, stratum
 def rows():
     with Path(__file__).with_suffix(".tsv").open() as file:
         records = list(csv.DictReader(file, delimiter="\t"))
+    with Path(__file__).with_name("hla_vienna.tsv").open() as file:
+        records.extend(csv.DictReader(file, delimiter="\t"))
     seen = set()
     families = {}
     for row in records:
@@ -142,12 +144,13 @@ def main():
     p.add_argument("action", choices=["prepare", "call", "fit", "score"])
     p.add_argument("data", type=Path)
     p.add_argument("directory", nargs="?", type=Path)
-    p.add_argument("--split", choices=["calibration", "evaluation", "long", "uncommon"], required=True)
+    p.add_argument("--split", choices=["calibration", "evaluation", "long", "uncommon", "vienna"], required=True)
+    p.add_argument("--reference", type=Path, help="GRCh38 FASTA for Vienna ONT CRAM extraction")
     p.add_argument("--platform", choices=["hifi", "ont"])
     p.add_argument("--rescue", action="store_true")
     p.add_argument("--calibration", type=Path)
     args = p.parse_args()
-    if args.rescue and (args.action != "call" or args.split == "long"):
+    if args.rescue and (args.action != "call" or args.split in ("long", "vienna")):
         p.error("Use --rescue only for WES call")
     if args.platform and args.split != "long":
         p.error("--platform selects a long-read subset")
@@ -167,7 +170,7 @@ def main():
         if not (root / "hla_gen.fasta").exists():
             (root / "hla_gen.fasta").symlink_to(fetch_imgt_hla_fasta("3650", genomic=True).resolve())
         for row in records:
-            prepare(root / (row["donor"] + "-" + row["assay"] + ".bam"), row, None)
+            prepare(root / (row["donor"] + "-" + row["assay"] + ".bam"), row, args.reference)
     elif args.action == "call":
         predict(root, args.directory, records, args.rescue)
     else:

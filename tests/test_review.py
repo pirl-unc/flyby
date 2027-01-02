@@ -222,3 +222,22 @@ def test_weak_frequency_signal_triggers_review_without_fraction():
     result = estimate_mixture(sites, af, normal, mixed)
     assert result["status"] == "trace_mixture" and result["fraction"] is None
     assert result["frequency_score"] >= 3
+
+
+def test_reference_sensitive_pair_beyond_display_limit_is_visible():
+    from flyby.console import summary
+    from flyby.hla_ranking import Ranking
+
+    ranking = Ranking(1)
+    scores = np.zeros((3, 3))
+    scores[0, 1], scores[0, 2] = 1.04, 1.0
+    reads = np.zeros_like(scores)
+    reads[0, 1], reads[0, 2] = 1000, 999
+    passed = scores > 0
+    words = np.zeros_like(scores)
+    ranking.record(np.array(["a", "b", "c"]), scores, passed, reads, reads, words, words, passed, 1, 1000)
+    row = ranking.finish({"a": "", "b": ""})
+    assert row["gap"] == pytest.approx(0.04) and row["evidence_gap"] == pytest.approx(0.001)
+    assert row["review_reasons"] == ["reference_sensitive"]
+    text = summary("rank-hla", dict(assay="wes", platform="short", loci={"HLA-A": row}))
+    assert "yes" in text and "sequence evidence alone" in text

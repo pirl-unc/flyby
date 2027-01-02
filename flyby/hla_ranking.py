@@ -79,7 +79,11 @@ class Ranking:
                 self.challenger = entry(other), (templates[a], templates[b])
 
         gap = float(best - score[i[passing[1]], j[passing[1]]]) if len(passing) > 1 else None
+        # The reference prior can separate nearly identical observations.
+        # Compare all passing sets, including those outside the display limit.
+        evidence_gap = float(data[lead] - data[passing[1:]].max()) if len(passing) > 1 else None
         self.report = dict(
+            evidence_gap=evidence_gap,
             alternatives=[entry(k) for k in passing[: self.limit]],
             screened=[entry(k) for k in failed[: self.limit]],
             eligible_sets=len(passing),
@@ -100,7 +104,11 @@ class Ranking:
             status = "single"
         else:
             status = "pair"
-        return dict(status=status, calls=sorted(calls), confidence=None, **self.report)
+        result = dict(status=status, calls=sorted(calls), confidence=None, **self.report)
+        gap = self.report.get("evidence_gap")
+        if status == "pair" and gap is not None and gap < 0.005 and (self.report["gap"] or 0) >= 0.01:
+            result["review_reasons"] = ["reference_sensitive"]
+        return result
 
 
 def ont_extension(ont: dict, wes: dict | None = None) -> list[str]:

@@ -1,5 +1,13 @@
 # Single-library HLA ranking
 
+Compare `gap` with `evidence_gap`. The latter excludes reference credit
+and compares the reported set with the strongest sequence-only competitor
+among passing sets, even beyond the display limit. A negative value means
+a different set led on sequence evidence. A reported pair with a margin
+of at least 0.01 but a sequence-only margin below 0.005 gets a
+`reference_sensitive` review flag. Neither margin is a probability.
+
+
 Run `flyby rank-hla` on one indexed BAM or CRAM. Use
 `flyby[bam]` for CRAM, with the correct reference and build.
 

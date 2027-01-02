@@ -40,7 +40,7 @@ def entry(directory, alignment, reference, assay, build, kind, *settings):
             path = Path(str(reference) + ext)
             if path.is_file():
                 files.append(path)
-    environment = (__version__, sys.byteorder, version("pysam"), version("mhcgnomes"))
+    environment = ("library-v1", __version__, sys.byteorder, version("pysam"), version("mhcgnomes"))
     key = (kind, environment, [_stamp(f) for f in files], assay, build, settings)
     digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     return Path(directory) / f"{kind}-{digest}.gz"

@@ -36,11 +36,11 @@ def _somatic_summary(result):
         for row in comparison["comparisons"][:8]:
             metrics = []
             if sv := row.get("breakpoints"):
-                metrics.append(f"{sv['shared_exact']} shared breakpoint coordinates")
+                metrics.append(f"Shared breakpoint coordinates {sv['shared_exact']}")
             if cn := row.get("copy_number"):
                 metrics.append(f"{cn['allele_specific_changed_bp']}/{cn['compared_bp']} bp with different CN")
             if expr := row.get("expression"):
-                metrics.append(f"{expr['shared_genes']} genes compared")
+                metrics.append(f"Genes compared {expr['shared_genes']}")
             lines.append(f"d{a} to d{b}   " + "   ".join(metrics))
     pairs = somatic.get("tumor_dna_pairs", [])
     if not pairs:
@@ -76,7 +76,7 @@ def _somatic_summary(result):
         lines.append(f"Showing 8 of {len(pairs)} comparisons.")
     limited = sum(len(p.get("purity_limited_markers", [])) for p in pairs)
     if limited:
-        lines.append(f"Unclear after checking purity and depth   {limited}")
+        lines.append(f"Unclear after checking purity, depth and copy number   {limited}")
     lines.append("Only = support in one run and a well-covered zero in the other.")
     lines.append("Excluded = inadequate or conflicting normal evidence.")
     return lines
@@ -103,6 +103,8 @@ def _hla_table(report, *, joint):
                 )
             if status == "pair" and review:
                 notes.append(f"{gene}   tied or poorly separated alternatives")
+            if row.get("review_reasons"):
+                review = True
             if row.get("ont_extension", {}).get("changed"):
                 review = True
                 notes.append(f"{gene}   ONT extension suggests {' / '.join(row['ont_extension']['calls'])}")
@@ -129,6 +131,7 @@ def _hla_table(report, *, joint):
                 "library_evidence_tie": "tied sequence evidence in normal DNA",
                 "unexplained_fragments": "many fragments support neither allele",
                 "shallow_ont_conflict": "shallow ONT conflicts with replicated DNA",
+                "reference_sensitive": "sequence evidence alone poorly separates this pair",
                 "prior_reversal": "reference credit changed the leader",
             }
             notes.append(f"{gene}   " + ", ".join(labels.get(reason, reason.replace("_", " ")) for reason in reasons))
